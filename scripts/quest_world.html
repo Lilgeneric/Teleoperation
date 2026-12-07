@@ -1,0 +1,102 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Quest 手柄采集</title>
+<style>body{background:#182126;color:#f4f7fa;font:24px system-ui;text-align:center;margin:7vh 5vw}button{font:inherit;padding:1em 2em;border-radius:12px}#start{display:block;margin:auto;min-height:5em;width:min(100%,28em)}button:focus-visible{outline:5px solid #75bfea}p{line-height:1.5}</style>
+<h1>Quest 手柄采集</h1><button autofocus id="start">进入手柄追踪</button><p id="status" role="status"></p>
+<button id="reload" hidden>重新载入追踪页</button>
+<script>
+const start=document.getElementById('start'), statusText=document.getElementById('status');
+const post=(name,value)=>fetch(name,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(value),cache:'no-store'});
+const reload=document.getElementById('reload');
+reload.onclick=()=>location.reload();
+let pageState='waiting',pendingHint=null;
+function announce(){post('status',{state:pageState,shown:document.visibilityState==='visible',detail:statusText.textContent}).catch(()=>{});}
+function status(state,message){
+  pageState=state;statusText.textContent=message;
+  clearTimeout(pendingHint);reload.hidden=state!=='error';
+  if(state==='starting')pendingHint=setTimeout(()=>{
+    reload.hidden=false;
+    statusText.textContent='请查看头显中的系统确认框；若没有提示且仍无响应，可重新载入追踪页。';announce();
+  },15000);
+  announce();
+}
+document.addEventListener('visibilitychange',announce);
+window.addEventListener('pageshow',announce);
+setInterval(()=>{if(pageState!=='tracking' && document.visibilityState==='visible')announce();},3000);
+let generation=0;
+async function begin(){
+  if(start.disabled)return;
+  start.disabled=true;
+  let session;
+  let connection=null,ack=null,retry=null,ended=false;
+  try{
+    status('starting','正在申请沉浸式追踪；如有系统弹窗，请在头显中确认。');
+    session=await navigator.xr.requestSession('immersive-vr',{requiredFeatures:['local-floor']});
+    session.addEventListener('end',()=>{
+      ended=true;ack=null;clearTimeout(retry);
+      if(connection)connection.close();
+      start.disabled=false;start.focus();
+      status('ended','头显已退出沉浸式追踪。选择上方按钮可重新进入。');
+    });
+    status('starting','正在取得房间坐标并初始化显示。');
+    const space=await session.requestReferenceSpace('local-floor');
+    if(ended)return;
+    const roomId=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('');
+    let revision=0,changeReason='session_start';
+    function interrupt(reason){generation++;changeReason=reason;}
+    interrupt('session_start');
+    space.addEventListener('reset',()=>{revision++;interrupt('space_reset');});
+    session.addEventListener('visibilitychange',()=>interrupt('visibility_change'));
+    const canvas=document.createElement('canvas');
+    const gl=canvas.getContext('webgl',{xrCompatible:true});
+    await gl.makeXRCompatible();
+    if(ended)return;
+    const layer=new XRWebGLLayer(session,gl);
+    session.updateRenderState({baseLayer:layer});
+    let frameNumber=0,delay=250;
+    function connect(){
+      if(ended)return;
+      const ws=new WebSocket(new URL('frame',location.href).href.replace(/^http/,'ws'));
+      connection=ws;ack=null;
+      ws.onmessage=event=>{
+        if(ended || ws!==connection)return;
+        if(ack===null)status('tracking','房间追踪已连接，可在主机启动遥操。');
+        ack=event.data;delay=250;
+      };
+      ws.onclose=()=>{
+        if(ended || ws!==connection)return;
+        ack=null;interrupt('transport_disconnect');
+        status('reconnecting','房间追踪仍在运行，正在重新连接主机…');
+        retry=setTimeout(connect,delay);delay=Math.min(delay*2,3000);
+      };
+    }
+    connect();
+
+    function frame(t,frame){
+      session.requestAnimationFrame(frameLoop);
+      gl.bindFramebuffer(gl.FRAMEBUFFER,layer.framebuffer);
+      gl.clearColor(.03,.07,.08,1);gl.clear(gl.COLOR_BUFFER_BIT);
+      const head=frame.getViewerPose(space), visible=session.visibilityState==='visible';
+      if(!ack || connection.readyState!==WebSocket.OPEN || connection.bufferedAmount>8192)return;
+      const hands={};
+      if(visible && head && !head.emulatedPosition){
+        for(const input of session.inputSources){
+          const pad=input.gamepad,side=input.handedness;
+          if(!['left','right'].includes(side)||!input.gripSpace||!pad||pad.mapping!=='xr-standard'||pad.buttons.length<6||!input.profiles.some(p=>p.includes('oculus-touch')||p.includes('meta-quest-touch')))continue;
+          const pose=frame.getPose(input.gripSpace,space);
+          if(!pose||pose.emulatedPosition)continue;
+          hands[side]={matrix:Array.from(pose.transform.matrix),primary:pad.buttons[4].pressed,secondary:pad.buttons[5].pressed,trigger:pad.buttons[0].value,grip:pad.buttons[1].value,profile:input.profiles[0]};
+        }
+      }
+      connection.send(JSON.stringify({space:'local-floor',room_id:roomId,room_revision:revision,change_reason:changeReason,
+        ack,generation,frame:++frameNumber,device_ms:t,visible,hands,head:head&&!head.emulatedPosition?Array.from(head.transform.matrix):null}));
+    }
+    const frameLoop=frame;
+    session.requestAnimationFrame(frameLoop);
+  }catch(e){
+    if(ended)return;
+    if(session)await session.end().catch(()=>{});
+    start.disabled=false;status('error',e.name+' '+e.message+'。请重新选择上方按钮。');
+  }
+}
+start.addEventListener('click',begin);
+status(navigator.xr?'waiting':'error',navigator.xr?'本次首次使用，请选择「进入手柄追踪」。':'浏览器没有提供 WebXR');
+</script></html>

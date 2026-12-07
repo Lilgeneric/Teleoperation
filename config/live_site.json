@@ -1,0 +1,95 @@
+{
+  "base_fixed": true,
+  "independent_power_stop_reachable": true,
+  "non_hand_support_ready": true,
+  "hands_outside_workspace": true,
+  "allowed_identification_channels": [
+    "can0",
+    "can1"
+  ],
+  "mapping_confirmed": true,
+  "operator_note": "User confirmed can1 viewer-left and can0 viewer-right by separate visible 20mm gripper cycles. Both arms on fixed base with sponge/catch support, reachable external supply stop, and hands outside. Real Quest control and finite automatic arm motion verified; no automatic disable/reset.",
+  "synthetic_test_authorized": true,
+  "synthetic_test_operator_request": "User explicitly requested emulating previous controller input to validate robot control before further manual tests.",
+  "physical_mapping_viewer_facing_robot": {
+    "can1": "left",
+    "can0": "right"
+  },
+  "controller_mapping": {
+    "can1": {
+      "hand": "left",
+      "follow": "X",
+      "hold": "Y"
+    },
+    "can0": {
+      "hand": "right",
+      "follow": "A",
+      "hold": "B"
+    }
+  },
+  "workspace_100mm_clearance_confirmed_channels": [
+    "can0",
+    "can1"
+  ],
+  "workspace_100mm_operator_confirmation": "User reconfirmed left gripper off table, at least10cm clearance in intended directions, gripper empty/no cables, hands outside and external power stop reachable.",
+  "workspace_100mm_confirmation_utc": "2026-11-09T13:05:34.023708+00:00",
+  "motion_inhibit_channels": {},
+  "latest_contact_event": {
+    "channel": "can1",
+    "confirmed_by_operator": "压着桌面",
+    "motion_inhibited": false,
+    "recorded_utc": "2026-11-09T12:20:23.333941+00:00",
+    "report": "reports/joint7_fault_passive_diagnosis.json",
+    "previous_clearance_no_longer_valid": true,
+    "operator_authorized_disable_report": "reports/operator_disable_can1_20261109_072742.json",
+    "disabled_confirmed": true,
+    "operator_contact_removed_confirmation": "已解除接触、稳固支撑，手已退出",
+    "contact_removed": true,
+    "operator_confirmation_utc": "2026-11-09T12:45:52.436627+00:00",
+    "recovery_enable_episode": "/home/generic/projects/Teleoperation/data/live_can1_20261109_074118_1708959",
+    "post_enable_passive_qualification_report": "/home/generic/projects/Teleoperation/reports/post_enable_passive_can1_20261109_074337.json",
+    "revalidated_profile_mm": 100,
+    "full_100mm_clearance_revalidated": true
+  },
+  "recovery_note": "Contact removed and current HOLD qualified. User subsequently reconfirmed10cm clearance and empty gripper.100mm plus bounded index-trigger following configured; fault checks retained.",
+  "gripper_clearance_confirmed_channels": [
+    "can1"
+  ],
+  "quest_follow_profile": {
+    "channel": "can1",
+    "workspace_mm": 300,
+    "translation_gain": 1,
+    "tcp_speed_mm_s": 50,
+    "tcp_accel_mm_s2": 100,
+    "joint_speed_deg_s": 10,
+    "joint_accel_deg_s2": 30,
+    "controller_speed_percent": 10,
+    "gripper_enabled": true,
+    "note": "Ideal unit-gain mapping; actual tracking is capped and delayed. No unlimited velocity/acceleration following.",
+    "gripper_max_width_mm": 100,
+    "gripper_open_mm": 100,
+    "gripper_range_verified_report": "reports/gripper_hardware_range_query.json",
+    "enable_on_start": true,
+    "orientation_range_deg": 0,
+    "continuous_mode_available": true,
+    "recommended_clutch": "button",
+    "boundary_behavior": "saturate target / retain HOLD; live input and trigger stay connected; inward reachable target resumes without restart"
+  },
+  "workspace_clearance_mm": {
+    "can1": 300
+  },
+  "workspace_300mm_confirmation": {
+    "channel": "can1",
+    "time_utc": "2026-11-10T04:32:55.741333+00:00",
+    "operator_response": "确认可以",
+    "scope": "intended directions; wrist/gripper/cables can avoid table"
+  },
+  "latest_session_collision": {
+    "channel": "can1",
+    "episode": "data/quest_20261202_073346_km42r9ip",
+    "fault": "joint7 0x70",
+    "disabled_verified": "reports/drive_fault_can1_20261202_073752.json",
+    "operator_confirmation": "接触已解除，向上有净空",
+    "recovery": "upright commissioning"
+  }
+}

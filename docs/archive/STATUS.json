@@ -1,0 +1,1352 @@
+{
+  "time_utc": "2026-11-10T04:45:00.058494+00:00",
+  "project_root": "/home/generic/projects/Teleoperation",
+  "repositories": {
+    "pyAgxArm": "d90e234ba8e408cfa964b38aa9120b3131fc9f85",
+    "QuestArmTeleop": "145b80360cf2c5f2e63179086d0aab2cb563826c",
+    "agx_arm_ros": "286633e0d2edb038ee3a1047d9feb7f614a1c076",
+    "agx_arm_urdf": "f1d16e77dee9184cd26be2a4d07bffeb9666474c"
+  },
+  "verified": {
+    "quest_input": {
+      "valid_packets": 776,
+      "both_controllers_packets": 776,
+      "duration_s": 14.77,
+      "average_hz": 52.47
+    },
+    "seven_joint_ROS_IK": {
+      "passed": true,
+      "input_source": "recorded real Quest sample, replayed for software verification",
+      "received_joint_messages": 5,
+      "sample_joints_rad": [
+        0.08339997628508106,
+        1.396142315073802,
+        -1.506812808970418,
+        0.6250362706666142,
+        -0.22020049203747724,
+        -0.2633735734318346,
+        0.845991922182376
+      ],
+      "CAN_opened": false,
+      "motor_commands_sent": false,
+      "node_exit": 0
+    },
+    "three_RGB_camera_ROS_recording": {
+      "episode": "/home/generic/projects/Teleoperation/data/20261108_073646_606fd4",
+      "counts": {
+        "camera_a": 100,
+        "camera_b": 100,
+        "camera_c": 99
+      },
+      "RMW": "default",
+      "exit_codes": [
+        0,
+        0
+      ],
+      "passed": true
+    },
+    "CAN_send_guard_tests": "8 passed; virtual backend only",
+    "initial_can1_live_feedback": "firmware 1.22; seven joints; enable feedback all false",
+    "simultaneous_live_RGB_VR_can0": {
+      "time_utc": "2026-11-08T14:52:15.591382+00:00",
+      "episode": "/home/generic/projects/Teleoperation/data/20261108_095027_10039b",
+      "complete_dual_arm_integration": false,
+      "unavailable_streams": [
+        "can1 observed arm state"
+      ],
+      "live_common_interval_s": 29.961,
+      "frequency_hz": {
+        "/teleop/dryrun/arm_a/feedback/joint_states": 50.0,
+        "/teleop/dryrun/arm_a/feedback/tcp_pose": 50.0,
+        "/teleop/dryrun/arm_a/feedback/status": 50.0,
+        "/teleop/dryrun/quest/quest_buttons": 56.85,
+        "/teleop/dryrun/quest/left_handle_pose": 56.85,
+        "/teleop/dryrun/quest/right_handle_pose": 56.85,
+        "/teleop/dryrun/arm_a/proposed_gripper": 30.0,
+        "/teleop/dryrun/arm_b/feedback/link": 1.0,
+        "/teleop/dryrun/arm_a/feedback/link": 1.0,
+        "/teleop/dryrun/cameras/camera_a/image_raw/compressed": 10.01,
+        "/teleop/dryrun/cameras/camera_b/image_raw/compressed": 9.97,
+        "/teleop/dryrun/cameras/camera_c/image_raw/compressed": 10.01
+      },
+      "can0_enable_feedback_all_false": true,
+      "can0_transmitted_queries": [
+        {
+          "id": "0x4af",
+          "data": "01"
+        }
+      ],
+      "actions_applied_to_robot": false,
+      "depth_recorded": false,
+      "JPEG_checks": {
+        "camera_a": {
+          "count": 301,
+          "first_last_size": [
+            [
+              320,
+              240
+            ],
+            [
+              320,
+              240
+            ]
+          ]
+        },
+        "camera_b": {
+          "count": 300,
+          "first_last_size": [
+            [
+              320,
+              240
+            ],
+            [
+              320,
+              240
+            ]
+          ]
+        },
+        "camera_c": {
+          "count": 301,
+          "first_last_size": [
+            [
+              320,
+              240
+            ],
+            [
+              320,
+              240
+            ]
+          ]
+        }
+      },
+      "VR_position_span_m": {
+        "/teleop/dryrun/quest/left_handle_pose": {
+          "x": 0.1294,
+          "y": 0.1065,
+          "z": 0.183
+        },
+        "/teleop/dryrun/quest/right_handle_pose": {
+          "x": 0.0292,
+          "y": 0.1896,
+          "z": 0.185
+        }
+      }
+    },
+    "clean_full_graph_shutdown": {
+      "exit_code": 0,
+      "child_errors": [],
+      "report": "reports/live_inputs_diagnostic.json"
+    },
+    "full_live_RGB_VR_both_arms": {
+      "node_errors": [],
+      "time_utc": "2026-11-08T14:57:11.368057+00:00",
+      "episode": "/home/generic/projects/Teleoperation/data/20261108_095640_8af4c0",
+      "input_source": "live hardware only; no replay",
+      "exit_code": 0,
+      "elapsed_s": 33.39,
+      "requested_modalities": [
+        "three RGB cameras",
+        "Quest controller poses and buttons",
+        "two NERO observed states"
+      ],
+      "depth_recorded": false,
+      "actions_applied_to_robot": false,
+      "topic_counts": {
+        "/teleop/dryrun/arm_b/feedback/joint_states": 1463,
+        "/teleop/dryrun/arm_b/feedback/tcp_pose": 1463,
+        "/teleop/dryrun/arm_b/feedback/status": 1463,
+        "/teleop/dryrun/arm_a/feedback/joint_states": 1463,
+        "/teleop/dryrun/arm_a/feedback/tcp_pose": 1463,
+        "/teleop/dryrun/arm_a/feedback/status": 1463,
+        "/teleop/dryrun/arm_b/feedback/link": 29,
+        "/teleop/dryrun/arm_a/feedback/link": 29,
+        "/teleop/dryrun/quest/quest_buttons": 1257,
+        "/teleop/dryrun/quest/left_handle_pose": 1257,
+        "/teleop/dryrun/quest/right_handle_pose": 1257,
+        "/teleop/dryrun/arm_a/proposed_gripper": 836,
+        "/teleop/dryrun/arm_b/proposed_gripper": 835,
+        "/teleop/dryrun/cameras/camera_a/image_raw/compressed": 180,
+        "/teleop/dryrun/cameras/camera_b/image_raw/compressed": 181,
+        "/teleop/dryrun/cameras/camera_c/image_raw/compressed": 181
+      },
+      "image_counts": {
+        "camera_a": 180,
+        "camera_b": 181,
+        "camera_c": 181
+      },
+      "missing_streams": [],
+      "common_live_interval_s": 17.921,
+      "counts_in_common_interval": {
+        "/teleop/dryrun/cameras/camera_a/image_raw/compressed": 178,
+        "/teleop/dryrun/cameras/camera_b/image_raw/compressed": 180,
+        "/teleop/dryrun/cameras/camera_c/image_raw/compressed": 180,
+        "/teleop/dryrun/quest/left_handle_pose": 917,
+        "/teleop/dryrun/quest/right_handle_pose": 917,
+        "/teleop/dryrun/quest/quest_buttons": 917,
+        "/teleop/dryrun/arm_a/feedback/joint_states": 896,
+        "/teleop/dryrun/arm_a/feedback/tcp_pose": 896,
+        "/teleop/dryrun/arm_a/feedback/status": 896,
+        "/teleop/dryrun/arm_b/feedback/joint_states": 896,
+        "/teleop/dryrun/arm_b/feedback/tcp_pose": 896,
+        "/teleop/dryrun/arm_b/feedback/status": 896
+      },
+      "observed_feedback_hz": {
+        "/teleop/dryrun/arm_b/feedback/joint_states": 50.0,
+        "/teleop/dryrun/arm_b/feedback/tcp_pose": 50.0,
+        "/teleop/dryrun/arm_b/feedback/status": 50.0,
+        "/teleop/dryrun/arm_a/feedback/joint_states": 50.0,
+        "/teleop/dryrun/arm_a/feedback/tcp_pose": 50.0,
+        "/teleop/dryrun/arm_a/feedback/status": 50.0,
+        "/teleop/dryrun/arm_b/feedback/link": 1.0,
+        "/teleop/dryrun/arm_a/feedback/link": 1.0,
+        "/teleop/dryrun/quest/quest_buttons": 45.07,
+        "/teleop/dryrun/quest/left_handle_pose": 45.06,
+        "/teleop/dryrun/quest/right_handle_pose": 45.06,
+        "/teleop/dryrun/arm_a/proposed_gripper": 30.0,
+        "/teleop/dryrun/arm_b/proposed_gripper": 29.96,
+        "/teleop/dryrun/cameras/camera_a/image_raw/compressed": 9.95,
+        "/teleop/dryrun/cameras/camera_b/image_raw/compressed": 10.04,
+        "/teleop/dryrun/cameras/camera_c/image_raw/compressed": 10.02
+      },
+      "motor_enable_feedback_all_false": true,
+      "CAN_audit_query_only": true,
+      "latest_arm_status": {
+        "/teleop/dryrun/arm_b/feedback/status": {
+          "ctrl_mode": 3,
+          "arm_status": 6,
+          "err_code": 0,
+          "motion_status": 0,
+          "joint_enabled": [
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false
+          ]
+        },
+        "/teleop/dryrun/arm_a/feedback/status": {
+          "ctrl_mode": 3,
+          "arm_status": 6,
+          "err_code": 0,
+          "motion_status": 0,
+          "joint_enabled": [
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false
+          ]
+        }
+      },
+      "JPEG_verification": {
+        "camera_a": {
+          "count": 180,
+          "first_last_dimensions": [
+            [
+              320,
+              240
+            ],
+            [
+              320,
+              240
+            ]
+          ]
+        },
+        "camera_b": {
+          "count": 181,
+          "first_last_dimensions": [
+            [
+              320,
+              240
+            ],
+            [
+              320,
+              240
+            ]
+          ]
+        },
+        "camera_c": {
+          "count": 181,
+          "first_last_dimensions": [
+            [
+              320,
+              240
+            ],
+            [
+              320,
+              240
+            ]
+          ]
+        }
+      },
+      "passed": true
+    },
+    "wireless_RGB_VR_both_arms": {
+      "adb_devices_at_start": "List of devices attached\n192.0.2.104:5555      device product:hollywood model:Quest_2 device:hollywood transport_id:11\n\n",
+      "quest_transport": {
+        "mode": "wifi",
+        "endpoint": "192.0.2.104:5555"
+      },
+      "continuous_fresh_streams_s": 15.148,
+      "node_errors": [],
+      "time_utc": "2026-11-09T03:16:37.974731+00:00",
+      "episode": "/home/generic/projects/Teleoperation/data/20261108_221614_5f7cf8",
+      "input_source": "live hardware only; no replay",
+      "exit_code": 0,
+      "elapsed_s": 26.03,
+      "requested_modalities": [
+        "three RGB cameras",
+        "Quest controller poses and buttons",
+        "two NERO observed states"
+      ],
+      "depth_recorded": false,
+      "actions_applied_to_robot": false,
+      "topic_counts": {
+        "/teleop/dryrun/arm_a/feedback/joint_states": 1101,
+        "/teleop/dryrun/arm_a/feedback/tcp_pose": 1101,
+        "/teleop/dryrun/arm_a/feedback/status": 1101,
+        "/teleop/dryrun/arm_b/feedback/joint_states": 1100,
+        "/teleop/dryrun/arm_b/feedback/tcp_pose": 1100,
+        "/teleop/dryrun/arm_b/feedback/status": 1100,
+        "/teleop/dryrun/arm_a/feedback/link": 22,
+        "/teleop/dryrun/arm_b/feedback/link": 22,
+        "/teleop/dryrun/quest/quest_buttons": 551,
+        "/teleop/dryrun/quest/left_handle_pose": 551,
+        "/teleop/dryrun/quest/right_handle_pose": 551,
+        "/teleop/dryrun/arm_b/proposed_gripper": 626,
+        "/teleop/dryrun/arm_a/proposed_gripper": 625,
+        "/teleop/dryrun/cameras/camera_a/image_raw/compressed": 176,
+        "/teleop/dryrun/cameras/camera_b/image_raw/compressed": 176,
+        "/teleop/dryrun/cameras/camera_c/image_raw/compressed": 176
+      },
+      "image_counts": {
+        "camera_a": 176,
+        "camera_b": 176,
+        "camera_c": 176
+      },
+      "missing_streams": [],
+      "common_live_interval_s": 17.462,
+      "counts_in_common_interval": {
+        "/teleop/dryrun/cameras/camera_a/image_raw/compressed": 175,
+        "/teleop/dryrun/cameras/camera_b/image_raw/compressed": 174,
+        "/teleop/dryrun/cameras/camera_c/image_raw/compressed": 175,
+        "/teleop/dryrun/quest/left_handle_pose": 486,
+        "/teleop/dryrun/quest/right_handle_pose": 486,
+        "/teleop/dryrun/quest/quest_buttons": 486,
+        "/teleop/dryrun/arm_a/feedback/joint_states": 873,
+        "/teleop/dryrun/arm_a/feedback/tcp_pose": 873,
+        "/teleop/dryrun/arm_a/feedback/status": 873,
+        "/teleop/dryrun/arm_b/feedback/joint_states": 873,
+        "/teleop/dryrun/arm_b/feedback/tcp_pose": 873,
+        "/teleop/dryrun/arm_b/feedback/status": 873
+      },
+      "observed_feedback_hz": {
+        "/teleop/dryrun/arm_a/feedback/joint_states": 50.0,
+        "/teleop/dryrun/arm_a/feedback/tcp_pose": 50.0,
+        "/teleop/dryrun/arm_a/feedback/status": 50.0,
+        "/teleop/dryrun/arm_b/feedback/joint_states": 50.0,
+        "/teleop/dryrun/arm_b/feedback/tcp_pose": 50.0,
+        "/teleop/dryrun/arm_b/feedback/status": 50.0,
+        "/teleop/dryrun/arm_a/feedback/link": 1.0,
+        "/teleop/dryrun/arm_b/feedback/link": 1.0,
+        "/teleop/dryrun/quest/quest_buttons": 26.39,
+        "/teleop/dryrun/quest/left_handle_pose": 26.39,
+        "/teleop/dryrun/quest/right_handle_pose": 26.39,
+        "/teleop/dryrun/arm_b/proposed_gripper": 30.0,
+        "/teleop/dryrun/arm_a/proposed_gripper": 30.0,
+        "/teleop/dryrun/cameras/camera_a/image_raw/compressed": 10.02,
+        "/teleop/dryrun/cameras/camera_b/image_raw/compressed": 10.01,
+        "/teleop/dryrun/cameras/camera_c/image_raw/compressed": 10.01
+      },
+      "motor_enable_feedback_all_false": true,
+      "CAN_audit_query_only": true,
+      "latest_arm_status": {
+        "/teleop/dryrun/arm_a/feedback/status": {
+          "ctrl_mode": 3,
+          "arm_status": 6,
+          "err_code": 0,
+          "motion_status": 0,
+          "joint_enabled": [
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false
+          ]
+        },
+        "/teleop/dryrun/arm_b/feedback/status": {
+          "ctrl_mode": 3,
+          "arm_status": 6,
+          "err_code": 0,
+          "motion_status": 0,
+          "joint_enabled": [
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false
+          ]
+        }
+      },
+      "JPEG_verification": {
+        "camera_a": {
+          "count": 176,
+          "first_last_dimensions": [
+            [
+              320,
+              240
+            ],
+            [
+              320,
+              240
+            ]
+          ]
+        },
+        "camera_b": {
+          "count": 176,
+          "first_last_dimensions": [
+            [
+              320,
+              240
+            ],
+            [
+              320,
+              240
+            ]
+          ]
+        },
+        "camera_c": {
+          "count": 176,
+          "first_last_dimensions": [
+            [
+              320,
+              240
+            ],
+            [
+              320,
+              240
+            ]
+          ]
+        }
+      },
+      "passed": true,
+      "usb_cable_removed_confirmed_by_user": true,
+      "verified_quest_serial": "QUEST_USB_SERIAL",
+      "network": {
+        "version": 1,
+        "updated_utc": "2026-11-09T03:10:32.661237+00:00",
+        "transport": "adb_tcp_wifi",
+        "ip": "192.0.2.104",
+        "port": 5555,
+        "endpoint": "192.0.2.104:5555",
+        "serial": "QUEST_USB_SERIAL",
+        "host_interface": "wlx500ff57a3990",
+        "host_source_ip": "192.0.2.102",
+        "requires_usb_bootstrap_after_headset_reboot": true
+      }
+    }
+  },
+  "current_CAN": {
+    "can0": "UP 1Mbps; NORMAL MOVE_J; all seven enabled, holding origin",
+    "can1": "UP1Mbps; NORMAL MOVE_J; all7enabled, latest operator position HOLD"
+  },
+  "current_quest": "wireless reconnected and serial verified at 192.0.2.100:5555",
+  "final_live_integration": {
+    "passed": true,
+    "transport": "wifi",
+    "report": "reports/quest_wifi_integration.json",
+    "episode": "/home/generic/projects/Teleoperation/data/20261108_221614_5f7cf8",
+    "common_live_interval_s": 17.462
+  },
+  "motor_enable_or_motion_commands_sent": true,
+  "RGB_depth": "three RGB + VR input + observed arm states; no depth, per user",
+  "remaining_before_real_motion": [],
+  "quest_wireless_option": {
+    "time_utc": "2026-11-09T03:18:08.085566+00:00",
+    "configured": true,
+    "selection": "scripts/start_wifi_dryrun.sh; QUEST_IP selected for all three Quest readers; no USB fallback",
+    "endpoint": "192.0.2.100:5555",
+    "host_source_ip": "192.0.2.103",
+    "host_interface": "enp3s0",
+    "wireless_live_tested": true,
+    "usb_cable_removed_confirmed_by_user": true,
+    "report": "reports/quest_wifi_integration.json",
+    "episode": "/home/generic/projects/Teleoperation/data/20261108_221614_5f7cf8",
+    "observed_ROS_VR_hz": 26.39,
+    "common_live_interval_s": 17.462,
+    "continuous_fresh_streams_s": 15.148,
+    "current_network_unchanged": true,
+    "latest_reconnection_report": "reports/quest_wifi_reconnect.json"
+  },
+  "current_live_control": {
+    "updated_utc": "2026-11-10T03:57:28.766869+00:00",
+    "stage": "startup enable and disabled-idle envelope fixed; current last-read can1 still disabled",
+    "active_control_process": null,
+    "actual_hardware_enabled": {
+      "can0": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "can1": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ]
+    },
+    "position_state": "Fresh firmware1.22 and feedback confirmed on both buses; disabled",
+    "physical_mapping_viewer_facing_robot": {
+      "can1": "left",
+      "can0": "right"
+    },
+    "holding_sessions": {
+      "can0": "/home/generic/projects/Teleoperation/data/live_can0_20261109_002755_1621103",
+      "can1": "/home/generic/projects/Teleoperation/data/live_can1_20261109_074118_1708959"
+    },
+    "safety_tests": "118passed; offline and virtualCAN only",
+    "reports": [
+      "reports/both_arms_automatic_motion_verified.json",
+      "reports/real_quest_motion_verified.json",
+      "reports/return_to_origin_verified.json",
+      "reports/live_capture_verified.json"
+    ],
+    "stop_file": "/home/generic/projects/Teleoperation/.state/stop_live",
+    "critical": "Operator requested ending the session. Do not automatically resume or clear stop_live.10cm/unit-gain/gripper configuration saved; actual Quest follow still unverified due input interruptions.",
+    "control_entry": "./scripts/start_quest_follow.sh --channel can1 --workspace-mm 100 --clutch none --headset-mode worn --duration 600 --execute",
+    "restrictions": "5..100mm selectable TCP radius; >5mm profile30deg joint offset;1deg/s,3mm/s,5deg/s^2, controller3%; no Quest gripper; single-arm executor",
+    "target_reached_flag_confirmed": false,
+    "final_stationary_report": "reports/final_stationary_window.json",
+    "workspace_100mm_report": "reports/workspace_100mm_verified.json",
+    "latest_software_validation": "reports/startup_enable_orientation_fix.json",
+    "new_hardware_operations_in_cli_change": false,
+    "new_hardware_operations_in_feedback_fix": "passive CAN and one firmware query only; no enable/motion/reset/disable",
+    "operator_requested_disable_report": "/home/generic/projects/Teleoperation/reports/operator_disable_can1_20261109_072742.json",
+    "actual_gripper_enabled": {
+      "can0": false,
+      "can1": false
+    }
+  },
+  "remaining_before_extended_teleoperation": [
+    "expand and validate operating envelope against tabletop and both arms",
+    "validate concurrent dual-arm execution",
+    "enable and validate Quest-trigger gripper control if requested",
+    "camera physical-role mapping and extrinsic calibration"
+  ],
+  "final_live_control_capture": {
+    "passed": true,
+    "episode": "/home/generic/projects/Teleoperation/data/capture_real_quest_20261109_003400",
+    "report": "reports/live_capture_verified.json",
+    "common_interval_s": 13.461,
+    "actual_targets": 407,
+    "RGB_frames_each": 136
+  },
+  "final_hardware_position_observation": "Stable over a 2-second passive window; retained position-control targets, no active writer. Firmware motion_status=1 is not target-reach success.",
+  "workspace_100mm": {
+    "time_utc": "2026-11-09T06:24:50.030148+00:00",
+    "episode": "/home/generic/projects/Teleoperation/data/live_can1_20261109_011244_1629330",
+    "workspace_radius_mm": 100,
+    "joint_offset_cap_deg": 30,
+    "joint_speed_limit_rad_s": 0.01745,
+    "tcp_speed_limit_m_s": 0.003,
+    "actual_target_count": 628,
+    "peak_observed_TCP_mm": 10.112566831286982,
+    "operator_confirmed_visible_movement": true,
+    "exit_error": null,
+    "active_controller": false,
+    "final_enabled": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    "automatic_disable": false,
+    "automatic_return": false,
+    "tests": "56 passed; virtual CAN/offline only",
+    "not_verified": "full100mm physical travel in all directions; higher speeds",
+    "final_joint_positions_rad": [
+      -0.13473941825396224,
+      1.5742520787138454,
+      -1.6384801951872368,
+      0.25092598655922477,
+      0.09807005066956137,
+      -0.26373670326886317,
+      1.189319712186496
+    ]
+  },
+  "cli_parameters": {
+    "updated_utc": "2026-11-09T10:02:32.865388+00:00",
+    "change": "Per-session CLI limits, offline config review, and headset desktop/worn modes",
+    "new_robot_or_Quest_operations": false,
+    "new_physical_speed_validation": false,
+    "validation": {
+      "full_previous_and_CLI_suite": "86passed in22.74s",
+      "additional_limit_traces": "3passed in5.38s",
+      "unique_checks_passed": 89
+    },
+    "default_config": {
+      "workspace_mm": 100,
+      "joint_range_deg": null,
+      "tcp_speed_mm_s": 3.0,
+      "joint_speed_deg_s": 0.9998113525032866,
+      "joint_accel_deg_s2": 5.001921551492087,
+      "controller_speed_percent": 3,
+      "translation_gain": 0.15,
+      "input_timeout_ms": 300.0,
+      "headset_mode": "desktop",
+      "effective_joint_range_deg": 29.999999999999996,
+      "joint_speed_rad_s": 0.01745,
+      "joint_accel_rad_s2": 0.0873,
+      "tcp_speed_m_s": 0.003,
+      "input_timeout_s": 0.3,
+      "channel": "can1",
+      "hand": "right",
+      "mode": "preview",
+      "duration_s": 120.0,
+      "hardware_accessed": false,
+      "execution_preconditions_checked": false
+    },
+    "gain1_example_config": {
+      "workspace_mm": 100,
+      "joint_range_deg": null,
+      "tcp_speed_mm_s": 50.0,
+      "joint_speed_deg_s": 10.0,
+      "joint_accel_deg_s2": 30.0,
+      "controller_speed_percent": 10,
+      "translation_gain": 1.0,
+      "input_timeout_ms": 300.0,
+      "headset_mode": "desktop",
+      "effective_joint_range_deg": 29.999999999999996,
+      "joint_speed_rad_s": 0.17453292519943295,
+      "joint_accel_rad_s2": 0.5235987755982988,
+      "tcp_speed_m_s": 0.05,
+      "input_timeout_s": 0.3,
+      "channel": "can1",
+      "hand": "right",
+      "mode": "preview",
+      "duration_s": 120.0,
+      "hardware_accessed": false,
+      "execution_preconditions_checked": false
+    },
+    "source_sha256": {
+      "scripts/nero_safe_teleop.py": "2f25e1e3135b5ad3a512e8cfc5633359d8e948b41f322430d9d61fd11c263be6",
+      "scripts/start_quest_control.sh": "d15789712a2e0c44af0af275a73daf4a82add8ea9973ed8145526fab1ecc280d",
+      "scripts/start_safe_teleop.sh": "97d4f56c0ea3d11fa83a239c458b911c1cf4fc71b65cea35b9cae64e24cdf0a4",
+      "checks/test_control_cli.py": "1d5dc4e2e035268df4f3e28d27e36e387fe55866e0ee41861bb7c953c8dfeb01"
+    },
+    "limits": "CLI acceptance and numerical tests do not certify physical tracking at higher speeds. Translation only; actual velocity matching is not guaranteed."
+  },
+  "CAN_feedback_fix": {
+    "updated_utc": "2026-11-09T10:47:38.818682+00:00",
+    "root_cause": "Large IK/collision workload overran20ms ticks; zero-time loop waits did not give the Python SDK receive thread enough execution time, producing stale cached kernel-timestamped frames while physical CAN remained healthy.",
+    "failed_operator_session": "/home/generic/projects/Teleoperation/data/live_can1_20261109_051506_1671673",
+    "fault": "arm status stale/fault: age=0.20099234580993652, code=0",
+    "original_CAN_state": "both interfaces UP1Mbps, zero reported interface errors/drops",
+    "before_busy_status_age_max_s": 1.415128231048584,
+    "after_yield_status_age_max_s": 0.010029792785644531,
+    "after_yield_status_over200ms": 0,
+    "independent_raw_status": {
+      "can1": {
+        "kernel_gap_s": {
+          "count": 5632,
+          "p50": 0.005000114440917969,
+          "p99": 0.008555412292480469,
+          "max": 0.011771678924560547
+        },
+        "receive_lag_s": {
+          "count": 5633,
+          "p50": 2.1696090698242188e-05,
+          "p99": 0.00012826919555664062,
+          "max": 0.0003993511199951172
+        },
+        "socket_drops": 0
+      },
+      "can0": {
+        "kernel_gap_s": {
+          "count": 5632,
+          "p50": 0.004975318908691406,
+          "p99": 0.007924318313598633,
+          "max": 0.009852886199951172
+        },
+        "receive_lag_s": {
+          "count": 5633,
+          "p50": 1.52587890625e-05,
+          "p99": 0.00012755393981933594,
+          "max": 0.00018978118896484375
+        },
+        "socket_drops": 0
+      }
+    },
+    "changes": [
+      "minimum2ms scheduler yield even when20ms cycle overruns",
+      "socket-local receive filtering; no controller push-rate changes",
+      "per-group kernel timestamp freshness rebased to monotonic time; joint group consistency",
+      "status200ms or joint150ms gaps immediately block new targets; recovery stable200ms plus fresh button release",
+      "hard500ms loss and real controller/driver errors still latch; no automatic enable/reset/disable",
+      "freshness/stop/watchdog rechecked after IK before committing targets",
+      "idle HOLD refresh reduced from50Hz to at most10Hz"
+    ],
+    "tests": "104passed in26.58s; virtualCAN/offline",
+    "main_preview": {
+      "episode": "/home/generic/projects/Teleoperation/data/live_can1_20261109_054420_1679319",
+      "input_source": "finite_simulated_controller_test",
+      "real_CAN_feedback": true,
+      "proposed_targets": 646,
+      "error": null,
+      "motion_or_enable_frames_sent": 0,
+      "firmware_queries": [
+        {
+          "id": "0x4af",
+          "data": "01"
+        }
+      ],
+      "max_frame_ages_s": {
+        "0x2a1": 0.009244112763553858,
+        "0x2a5": 0.00719757447950542,
+        "0x2a6": 0.009330870700068772,
+        "0x2a7": 0.009034264483489096,
+        "0x2a9": 0.00872931513004005,
+        "0x261": 0.02255085262004286,
+        "0x262": 0.022254053852520883,
+        "0x263": 0.022004146478138864,
+        "0x264": 0.02175375842489302,
+        "0x265": 0.021564160706475377,
+        "0x266": 0.021587679162621498,
+        "0x267": 0.021782681113108993
+      },
+      "transient_pauses": 0,
+      "final_enabled_feedback": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    "real_Quest_motion_retest_after_fix": true,
+    "source_sha256": {
+      "scripts/nero_safe_teleop.py": "21b9596bb30d8387c66e3c0086e580fff69146108ac6a4f34e01fbb6fc9ec885",
+      "scripts/nero_readonly.py": "f6394d796d29400d4db61b4e7c5b93f6799c88d77ef51747a3d62efbd2d17b21",
+      "scripts/nero_feedback.py": "8459c211f8bb1251c02ad2f008f22bfb13b0572d89e891ce5e43373d42c6d46c"
+    },
+    "subsequent_retest_result": "179 targets sent with fresh input/CAN feedback; stopped on real joint7 collision. See collision_fault."
+  },
+  "collision_fault": {
+    "updated_utc": "2026-11-09T12:23:48.150473+00:00",
+    "channel": "can1",
+    "viewer_facing_robot_side": "left",
+    "firmware_version_previously_verified": "1.22",
+    "cause_assessment": "Physical tabletop contact confirmed by operator; controller and joint7 collision protection latched. Not the previous feedback timeout.",
+    "operator_observation": "压着桌面",
+    "mechanical_contact_resolved": true,
+    "controller_fault_cleared": true,
+    "motion_inhibited": false,
+    "arm_status": {
+      "ctrl_mode": 1,
+      "arm_status": 7,
+      "mode_feedback": 1,
+      "motion_status": 0,
+      "err_code": 0
+    },
+    "enabled_feedback": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    "first_fault": {
+      "joint": 7,
+      "frame_id": "0x267",
+      "raw": "00eb003236700000",
+      "foc_status_code": 112,
+      "foc_status_hex": "0x70",
+      "kernel_timestamp_s": 1794226904.5474954,
+      "receive_wall_time_s": 1794226904.547511,
+      "voltage_V": 23.5,
+      "driver_C": 50,
+      "motor_C": 54,
+      "bus_current_A": 0.0,
+      "flags": {
+        "voltage_too_low": false,
+        "motor_overheating": false,
+        "driver_overcurrent": false,
+        "driver_overheating": false,
+        "collision_status": true,
+        "driver_error_status": true,
+        "driver_enable_status": true,
+        "stall_status": false
+      },
+      "active_faults": [
+        "collision_status",
+        "driver_error_status"
+      ]
+    },
+    "latest_passive_report": "/home/generic/projects/Teleoperation/reports/drive_fault_can1_20261109_072147.json",
+    "earlier_passive_report": "/home/generic/projects/Teleoperation/reports/joint7_fault_passive_diagnosis.json",
+    "changes": [
+      "can1 protected execution entry blocked before Quest/CAN connection",
+      "obsolete can1 100mm clearance revoked",
+      "raw driver fault packet latched and included in events/manifest",
+      "startup and pre-target hardware fault checks",
+      "HOLD position frame refresh suppressed after hardware fault; no reset/disable/clear",
+      "passive diagnostic command added"
+    ],
+    "validation": {
+      "tests_passed": 118,
+      "elapsed_s": 26.5,
+      "scope": "offline, injected faults and virtual CAN only; no real robot actuation",
+      "latest_passive_duration_s": 3,
+      "passive_frames_sent": []
+    },
+    "not_implemented": "Table/environment collision geometry and a verified escape path from the current contact; no automatic physical recovery.",
+    "next_step": "Wake Quest/app/controllers; run explicit5mm guarded command. No full100mm clearance or new actual follow-motion test.",
+    "source_commit": "d90e234ba8e408cfa964b38aa9120b3131fc9f85",
+    "source_sha256": {
+      "scripts/nero_safe_teleop.py": "4481a297d896a8449fdffb2873f9d193a852b66d9b5062c689246c5f12d37156",
+      "scripts/nero_faults.py": "cecc617b6006312f3ffd5f4ad74df5da834c909735a1d415d71e1b8a01c5a0bf",
+      "scripts/identify_gripper.py": "ebd1875086d7d77cf3aeb7ef41b0d2989a715bb18ff3bc2a687edb11eb5dd770",
+      "scripts/start_safe_teleop.sh": "99134e56872ed1d60960a42d2398695166e70d8fceb5d888e666ed83b5e1b72a",
+      "scripts/diagnose_drive_fault.py": "bdf20044463ecc962ed3ea34b95e8c495f1ee3e07009f4225a25b7c0b1920c43",
+      "checks/test_drive_faults.py": "0897d60fd7bd8b2d4a052273ed23f675fd65bde44ee1b9c56003785cf0cd5373",
+      "config/live_site.json": "c1e10a638b9036b00b86e1b143b93c086af9eef88caf8eee7b21bcd2500bee64"
+    },
+    "latest_update_utc": "2026-11-09T12:29:31.857007+00:00",
+    "fault_clear_method": "One explicit operator-authorized disable frame; no clear/reset API used",
+    "latest_hardware_state": {
+      "enabled": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "arm_status": {
+        "ctrl_mode": 1,
+        "arm_status": 0,
+        "mode_feedback": 1,
+        "motion_status": 0,
+        "err_code": 0
+      },
+      "joint7_status": "0x40; enabled, no fault bits",
+      "physical_contact_resolution": "operator confirmed removed",
+      "motion_inhibited": false,
+      "released_workspace_mm": 5
+    },
+    "CAN_frames_sent_in_passive_diagnostics": [],
+    "CAN_frames_sent_in_operator_authorized_disable": [
+      {
+        "id": "0x471",
+        "data": "0801000000000000",
+        "wall_time_s": 1794227260.9307787
+      }
+    ],
+    "operator_disable_report": "/home/generic/projects/Teleoperation/reports/operator_disable_can1_20261109_072742.json"
+  },
+  "contact_removed_recovery": {
+    "updated_utc": "2026-11-09T12:48:22.795669+00:00",
+    "channel": "can1",
+    "physical_side_when_facing_robot": "left",
+    "operator_confirmation": "已解除接触、稳固支撑，手已退出",
+    "mechanical_contact_removed_confirmed_by_operator": true,
+    "automatic_displacement_test_performed": false,
+    "enable_episode": "/home/generic/projects/Teleoperation/data/live_can1_20261109_074118_1708959",
+    "enable_attempt_error_preserved": "Controller fault status=10",
+    "enable_attempt_explanation": "Session stopped all sends on status10. No reset/clear/re-enable followed. Subsequent passive sampling found normal status0; cause of the brief status10 is unconfirmed.",
+    "post_exit_passive_qualification": {
+      "report": "/home/generic/projects/Teleoperation/reports/post_enable_passive_can1_20261109_074337.json",
+      "qualified": true,
+      "required_duration_s": 8,
+      "samples": 283,
+      "CAN_frames_sent": [],
+      "final_arm_status": {
+        "ctrl_mode": 1,
+        "arm_status": 0,
+        "mode_feedback": 1,
+        "motion_status": 0,
+        "err_code": 0
+      },
+      "enabled": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "peak_joint_delta_deg": 0.010000000000005739,
+      "peak_TCP_delta_mm": 0.0254749514021548
+    },
+    "quest_preview": {
+      "episode": "/home/generic/projects/Teleoperation/data/live_can1_20261109_074434_1709696",
+      "error": null,
+      "wireless_endpoint": "192.0.2.102:5555",
+      "wireless_serial_verified": true,
+      "input_packets": 46,
+      "actual_motion_frames_sent": 0,
+      "firmware_queries": [
+        {
+          "id": "0x4af",
+          "data": "01"
+        }
+      ],
+      "input_became_ready": true,
+      "continuous_input_entire_window": false,
+      "headset_last_power_state": "Asleep",
+      "requirement": "Wake headset/controllers; keep tracking app foreground; wait for Quest input READY. No current end-to-end motion retest was performed."
+    },
+    "released_workspace_mm": 5,
+    "full100mm_clearance_revalidated": false,
+    "active_teleop_process": false,
+    "held_session_ledger_updated": true,
+    "no_fault_checks_weakened": true,
+    "offline_preflight_checks": {
+      "5mm_site_gate": "passed",
+      "100mm_site_gate": "rejected; clearance absent",
+      "new_hold_proof_gate": "passed",
+      "CLI_print_config": "passed without hardware"
+    },
+    "existing_software_regression": "118 offline/virtualCAN tests passed previously; core control code unchanged during this recovery",
+    "one_shot_guard_virtual_check": "SDK encoding verified; exactly one enable/current-pose HOLD, changed target/high speed/reset/disable rejected",
+    "start_command": "./scripts/start_quest_control.sh --channel can1 --workspace-mm 5 --headset-mode desktop --execute",
+    "source_sha256": {
+      "config/live_site.json": "47450dd1e803f6de3199cdc2b434f3ec30dff4080c41506a8a589fcef36f1c40",
+      "config/held_sessions.json": "7a87fc0475ff448a8615e84cd1cae2e72f1e6fbfe3619c52a7a17847cf49d387"
+    }
+  },
+  "quest_gripper_follow_setup": {
+    "updated_utc": "2026-11-09T13:36:12.188196+00:00",
+    "stage": "configured; operator requested shutdown before successful Quest motion validation",
+    "channel": "can1",
+    "profile": {
+      "workspace_mm": 100,
+      "translation_gain": 1,
+      "tcp_speed_mm_s": 50,
+      "tcp_accel_mm_s2": 100,
+      "joint_speed_deg_s": 10,
+      "joint_accel_deg_s2": 30,
+      "controller_speed_percent": 10,
+      "gripper": {
+        "enabled": true,
+        "trigger": "rightTrig",
+        "width_range_mm": [
+          0,
+          70
+        ],
+        "speed_mm_s": 5,
+        "accel_mm_s2": 20,
+        "force_N": 1
+      },
+      "A": "hold to follow both arm and gripper; release holds both",
+      "B": "hold; a fresh A release is required"
+    },
+    "tests": {
+      "passed": 146,
+      "elapsed_s": 35.78,
+      "scope": "offline/virtualCAN; includes real geometry, trigger/width planner, exact SDK frame scopes and CLI profile"
+    },
+    "actual_follow_motion_reverified": false,
+    "speed_or_acceleration_matching_physically_certified": false,
+    "unresolved_input_issue": "Guardian/sleep repeatedly interrupted tracking; no A press reached any live window. Pure input diagnosis captured190 empty raw button fields. Not enough evidence to blame parser or A hardware.",
+    "live_windows": [
+      {
+        "episode": "/home/generic/projects/Teleoperation/data/live_can1_20261109_080719_1714119",
+        "error": null,
+        "actual_joint_targets": 0,
+        "actual_gripper_targets": 0,
+        "A_press_samples": 0
+      },
+      {
+        "episode": "/home/generic/projects/Teleoperation/data/live_can1_20261109_081030_1715610",
+        "error": null,
+        "actual_joint_targets": 0,
+        "actual_gripper_targets": 0,
+        "A_press_samples": 0
+      },
+      {
+        "episode": "/home/generic/projects/Teleoperation/data/live_can1_20261109_081204_1715937",
+        "error": null,
+        "actual_joint_targets": 0,
+        "actual_gripper_targets": 0,
+        "A_press_samples": 0
+      },
+      {
+        "episode": "/home/generic/projects/Teleoperation/data/live_can1_20261109_081722_1716830",
+        "error": null,
+        "actual_joint_targets": 0,
+        "actual_gripper_targets": 0,
+        "A_press_samples": 0
+      }
+    ],
+    "shutdown_report": "/home/generic/projects/Teleoperation/reports/operator_shutdown_20261109_083456.json",
+    "all_arms_and_grippers_disabled": true,
+    "stop_flag_retained": true,
+    "active_control_process": false,
+    "source_sha256": {
+      "scripts/nero_safe_teleop.py": "6b6c175bef4174f651bcde155b5f2ddc26d821320ea1e160908b50df43be8907",
+      "scripts/nero_gripper.py": "7d24c6d745250ef92360e8b31d78282e1811ba2054644faf2b4bae7b33209891",
+      "scripts/nero_feedback.py": "893df839da052615fa5e99efabad54987907f12bfd3b95a70274b2c31dc3bed8",
+      "scripts/start_quest_control.sh": "ae8c9ad0bad978f1257acc231d8d5b03bc98b11a6208792d9a8a378623f656a1",
+      "scripts/start_quest_follow.sh": "e2b876b3fe03637252ae54a52dfa80ffe605352bca783448b9711b2b06f49e91",
+      "scripts/diagnose_quest_buttons.py": "528c816f3d81ac6d2d242b1333f13656eeb1e23cfada7a95ef1ce38255b08044",
+      "checks/test_quest_gripper_follow.py": "d606a60e2fe9912947306d5419149b02a11ead1327f412251a9ad9137f67d725"
+    }
+  },
+  "operator_shutdown": {
+    "created_utc": "2026-11-09T13:34:54.672744+00:00",
+    "reason": "User explicitly requested direct disable and ending the session.",
+    "automatic_reenable": false,
+    "motion_reset_or_homing": false,
+    "stop_flag_retained": true,
+    "channels": [
+      {
+        "channel": "can0",
+        "confirmed_disabled": true,
+        "frames_sent": [
+          {
+            "id": "0x471",
+            "data": "0801000000000000",
+            "wall_time_s": 1794231294.703263
+          },
+          {
+            "id": "0x159",
+            "data": "0000000000000000",
+            "wall_time_s": 1794231294.7033494
+          }
+        ],
+        "initial_enabled": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "initial_gripper_enabled": true,
+        "final_joint_enabled": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "final_gripper_enabled": false,
+        "final_arm_status": {
+          "ctrl_mode": 1,
+          "arm_status": 6,
+          "mode_feedback": 1,
+          "motion_status": 0,
+          "err_code": 0
+        }
+      },
+      {
+        "channel": "can1",
+        "confirmed_disabled": true,
+        "frames_sent": [
+          {
+            "id": "0x471",
+            "data": "0801000000000000",
+            "wall_time_s": 1794231295.7190325
+          },
+          {
+            "id": "0x159",
+            "data": "0000000000000000",
+            "wall_time_s": 1794231295.7191634
+          }
+        ],
+        "initial_enabled": [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true
+        ],
+        "initial_gripper_enabled": true,
+        "final_joint_enabled": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "final_gripper_enabled": false,
+        "final_arm_status": {
+          "ctrl_mode": 1,
+          "arm_status": 6,
+          "mode_feedback": 1,
+          "motion_status": 0,
+          "err_code": 0
+        }
+      }
+    ],
+    "all_disabled_confirmed": true,
+    "finished_utc": "2026-11-09T13:34:56.752944+00:00"
+  },
+  "CAN_transport_repair": {
+    "updated_utc": "2026-11-10T03:23:41.428597+00:00",
+    "stage": "CAN transport and both firmware/feedback paths restored; no robot actuation",
+    "initial_problem": "Both interfaces re-enumerated DOWN; after UP there were still no replies and no completed TX. Physical NERO USB reconnect plus1Mbps configuration restored response.",
+    "serial_mapping_verified": {
+      "can0": "004600264648570220393831",
+      "can1": "003100224648570A20303731"
+    },
+    "software_changes": [
+      "Read-only CAN validation before SDK sockets/receiver threads",
+      "CAN preflight before Quest connection in launcher",
+      "DOWN error includes exact sudo transport recovery command"
+    ],
+    "tests": {
+      "passed": 66,
+      "elapsed_s": 7.77,
+      "scope": "offline and virtual CAN; affected CLI/guards/preflight"
+    },
+    "hardware_verification": {
+      "report": "/home/generic/projects/Teleoperation/reports/can_reconnect_verified.json",
+      "can0": {
+        "firmware": "1.22",
+        "feedback_verified": true,
+        "enabled": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ]
+      },
+      "can1": {
+        "firmware": "1.22",
+        "feedback_verified": true,
+        "enabled": [
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ]
+      },
+      "motion_or_enable_frames_sent": 0
+    },
+    "settings_changed": false,
+    "next_command": "./scripts/start_quest_follow.sh --channel can1 --workspace-mm 100 --headset-mode worn --duration 600 --execute",
+    "source_sha256": {
+      "scripts/nero_readonly.py": "46d66ad23355de384619e9ad1240430f3ecceb2c927bed6b36badbae103066a8",
+      "scripts/start_safe_teleop.sh": "e5009bea922eaa8121de2a55acb2e765c0c9dcd8a3ae72cd94a8e9026e161ceb",
+      "scripts/check_can_transport.py": "1ed0103fad0999ab79de66705d9bab9448af70eb48624e862c13e377d508a97c",
+      "checks/test_can_startup.py": "09ed82e2f33e1aed807d303c5e2f73ea0752edc719f36629e976fe0df0e026a2"
+    }
+  },
+  "gripper_hardware_range_fix": {
+    "updated_utc": "2026-11-10T03:34:12.767493+00:00",
+    "root_cause": "Normal84.836mm width feedback rejected by hardcoded70mm model assumption; error incorrectly said uncalibrated.",
+    "hardware_range_query": {
+      "CAN_queries_sent": [
+        {
+          "id": "0x477",
+          "data": "0400000003000000"
+        }
+      ],
+      "raw_parameter_response": [
+        "6464010000000000"
+      ],
+      "parameters": {
+        "teaching_range_per": 100,
+        "max_range_config": 0.1,
+        "teaching_friction": 1
+      }
+    },
+    "actual_startup_preflight": {
+      "shared_startup_validation_passed": true,
+      "gripper_width_mm": 84.836,
+      "hardware_configured_max_mm": 100,
+      "gripper_planner_initial_width_mm": 84.836,
+      "joint_model_validation": "passed",
+      "enabled": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "CAN_frames_sent": []
+    },
+    "changes": [
+      "explicit hardware stroke setting supports70/100mm models",
+      "feedback, planner, current HOLD and command guard share configured range",
+      "follow entry selects verified100mm range and100mm open width",
+      "mode/range error messages report actual values instead of claiming missing calibration"
+    ],
+    "calibration_or_motor_motion_performed": false,
+    "tests": {
+      "passed": 94,
+      "elapsed_s": 15.45,
+      "scope": "offline/virtualCAN,70mm compatibility, measured84.836mm acceptance,100mm full stroke/reversal and SDK guard"
+    },
+    "next_command": "./scripts/start_quest_follow.sh --channel can1 --workspace-mm 100 --headset-mode worn --duration 600 --execute",
+    "source_sha256": {
+      "scripts/nero_gripper.py": "70ce358702180f0d5f859be49b271c36ad6475c0e3479fde578962add0314fb2",
+      "scripts/nero_safe_teleop.py": "b5b6a469bf48478d10ef3412f912f26d759370686c60b83da62f944afc59148a",
+      "scripts/start_quest_control.sh": "414636ef85cd47844e8a4a2bf65cec68ef456774c688c5d87965e12b44f38171",
+      "scripts/start_quest_follow.sh": "31b06999906f97c82b6f15f8db9e86f4869103d7a8436f1a42e83b459348b3b3",
+      "checks/test_gripper_hardware_range.py": "749bb0fbe7d207dd12907835ab8cd8ff4450c28571685927e613fdd1384609a7"
+    }
+  },
+  "startup_enable_orientation_fix": {
+    "updated_utc": "2026-11-10T03:57:28.766869+00:00",
+    "failed_session": "data/live_can1_20261109_224013_1827864",
+    "observed_failure": {
+      "error": "session orientation envelope",
+      "enabled_by_this_session": false,
+      "final_enabled": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ],
+      "A_pressed_packets": 0,
+      "joint_targets": 0
+    },
+    "root_cause": "Disabled waiting phase applied an active-session orientation envelope to passive joint drift; A-only deferred enable also meant no enable happened without an A event.",
+    "changes": [
+      "follow entry uses enable-on-start; confirms all7 enabled and normal then holds fresh measured pose",
+      "disabled idle validates model only; session anchor captured after actual enable",
+      "follow profile disables arbitrary5deg extra orientation envelope; mechanical model and100mm spatial limits remain",
+      "explicit --clutch none follows fresh foreground pose without fabricating A input; B or Ctrl+C ends it",
+      "console distinguishes WAIT_ENABLE from enabled HOLD and uses AUTO label in continuous mode"
+    ],
+    "tests": {
+      "passed": 168,
+      "elapsed_s": 38.61,
+      "scope": "offline/virtualCAN; recorded disabled drift regression, fresh post-enable HOLD mock, continuous gate, existing motion/feedback/gripper/CLI tests"
+    },
+    "real_motor_enable_or_motion_performed_during_fix": false,
+    "hardware_enable_validation_after_fix": "not performed; remains disabled at last passive read",
+    "next_command": "./scripts/start_quest_follow.sh --channel can1 --workspace-mm 100 --clutch none --headset-mode worn --duration 600 --execute",
+    "behavior": "Execution enables immediately and holds; after Quest input READY, continuous mode starts following without A. Index trigger controls gripper. Input loss/fault stops following; no automatic disable/reset.",
+    "source_sha256": {
+      "scripts/nero_safe_teleop.py": "2e514c61de0acdf572a826115dfcd6679539fbc69a1b1c5d905343b00f741a75",
+      "scripts/start_quest_control.sh": "75e1af558e420dad5baee578459ec28d9d59d60be7b736e1c88ac551f6853636",
+      "scripts/start_quest_follow.sh": "43e94d8df3b6d99eaa40ff6ae52d80d3bc4924803cc55df47188e23670e9b864",
+      "checks/test_startup_enable.py": "96b03482afd05067915904095f05b0ba21cfa4d4867f7dd0ff08495dd9323049"
+    }
+  },
+  "latest_quest_control_update": {
+    "updated_utc": "2026-11-10T04:45:00.058494+00:00",
+    "current_profile": {
+      "workspace_mm": 300,
+      "clutch": "button",
+      "translation_gain": 1,
+      "tcp_speed_mm_s": 50,
+      "tcp_accel_mm_s2": 100,
+      "gripper": true
+    },
+    "software_validation": "90 affected follow/workspace/CLI/gripper/startup tests passed;8 reader stream tests passed separately",
+    "operator_confirmed_visible_motion": true,
+    "real_100mm_episode": "/home/generic/projects/Teleoperation/data/live_can1_20261109_231844_1834889",
+    "measured_FK_motion_mm": 98.17,
+    "previous_stop_reason": "session TCP envelope; controller fault code0",
+    "button_diagnostic": "/home/generic/projects/Teleoperation/reports/quest_buttons_20261109_232910.json",
+    "A_true_samples": 389,
+    "right_trigger_max": 1,
+    "current_300mm_episode": "/home/generic/projects/Teleoperation/data/live_can1_20261109_233827_1838870",
+    "current_300mm_hardware_result": "operator confirmed normal; A following, trigger width and44 same-process reachable-target recoveries verified",
+    "changes": [
+      "resume native app without force-stop",
+      "reconnect closed ADB logcat stream and expose packet/error counts",
+      "enable after valid selected-hand input",
+      "A-button default restored per operator",
+      "300mm workspace accepted for confirmed can1",
+      "brake before position goal",
+      "replace coarse goal halving with feasible-fraction search",
+      "reject invalid proposed targets while retaining input and trigger processing",
+      "retain drive faults and feedback-loss HOLD"
+    ],
+    "source_sha256": {
+      "scripts/nero_safe_teleop.py": "9879a0f3d5632fbf91c76b29b9b888346abb9da3671755e7173520b579abcb98",
+      "scripts/start_quest_follow.sh": "88b7a82e7b9bb844c0dcfd6c6145a7fbd42b7631d77c3e552693571b09950691",
+      "QuestArmTeleop/src/oculus_reader/scripts/oculus_reader.py": "ece9073c74f70a7069f8865f6ab4f759723c7af1a520ba94aa8350f0eec6b9f1"
+    },
+    "hardware_verification": {
+      "episode": "/home/generic/projects/Teleoperation/data/live_can1_20261109_233827_1838870",
+      "workspace_configured_mm": 300,
+      "clutch": "button",
+      "operator_feedback": "功能正常",
+      "arm_targets_sent": 4991,
+      "gripper_targets_sent": 4991,
+      "max_FK_displacement_from_run_start_mm": 137.174,
+      "max_FK_radius_from_workspace_origin_mm": 192.719,
+      "gripper_observed_minmax_mm": [
+        73.015,
+        99.833
+      ],
+      "trigger_minmax": [
+        0.0,
+        1.0
+      ],
+      "rejected_goal_reasons": {
+        "model joint limit": 44
+      },
+      "same_process_goal_recoveries": 44,
+      "exit_reason": "Quest input stale during tracking: latched HOLD",
+      "exit_signal": null,
+      "duration_configured_s": 600.0,
+      "final_enabled_feedback": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "quest_awake_override_restored": true,
+      "full_300mm_physical_excursion_tested": false,
+      "physical_synchronization_exactly_equal_to_hand": false,
+      "final_passive_controller_error_code": 0,
+      "final_passive_controller_fault_present": false,
+      "final_passive_feedback_verified": true,
+      "verified_utc": "2026-11-10T04:45:00.058494+00:00"
+    }
+  },
+  "current_stage": "Quest can1 A-button300mm profile verified by operator; robot holding enabled, no active following; latest exit was Quest input stale"
+}

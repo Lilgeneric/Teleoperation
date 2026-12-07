@@ -1,0 +1,18 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>Quest / NERO 回看</title>
+<style>body{font:16px system-ui,sans-serif;max-width:1100px;margin:2rem auto;padding:0 1rem;color:#18272e;background:#fafbf9}h1{font-size:1.6rem}#rgb{display:flex;gap:.6rem}figure{margin:0;flex:1}figure img,.plot{width:100%}img:not([src]){visibility:hidden}#controls{display:flex;align-items:center;gap:.8rem;margin:1rem 0}input{flex:1}pre{white-space:pre-wrap;overflow-wrap:anywhere}button{padding:.5rem 1rem}output{font-variant-numeric:tabular-nums}</style>
+<h1>Quest / OPEN NERO 回看</h1><p><!--CLOCK--></p><div id="rgb"></div>
+<div id="controls"><button id="play">播放</button><input id="seek" type="range" min="0" step=".01" value="0" aria-label="时间"><output id="clock"></output></div>
+<pre id="feedback"></pre><!--PLOTS-->
+<script>const tracks=/*TRACKS*/;
+const rgb=document.getElementById('rgb'), seek=document.getElementById('seek'), play=document.getElementById('play'), imgs={};
+for(const k of Object.keys(tracks).filter(k=>k.startsWith('RGB'))){const f=document.createElement('figure'),im=document.createElement('img'),cap=document.createElement('figcaption');cap.textContent=k;f.append(im,cap);rgb.append(f);imgs[k]=im}
+seek.max=Math.max(...Object.values(tracks).filter(a=>a.length).map(a=>a[a.length-1][0]));
+function frame(t){seek.value=t;document.querySelector('#clock').textContent=t.toFixed(2)+' / '+Number(seek.max).toFixed(2)+' s';let lines=[];
+for(const [k,v] of Object.entries(tracks)){let lo=0,hi=v.length;while(lo<hi){let m=(lo+hi)>>1;if(v[m][0]<=t)lo=m+1;else hi=m}
+const item=v[lo-1],valid=item&&t-item[0]<.35;if(imgs[k]){if(valid){if(imgs[k].getAttribute('src')!==item[1])imgs[k].src=item[1]}else imgs[k].removeAttribute('src')}else lines.push(k+'  '+(valid?JSON.stringify(item[1],(k,v)=>typeof v==='number'?Number(v.toFixed(4)):v):'—'))}
+document.querySelector('#feedback').textContent=lines.join('\n')}
+let animation=0,base=0;function pause(){cancelAnimationFrame(animation);animation=0;play.textContent='播放'}
+function tick(now){let t=(now-base)/1000;frame(Math.min(t,+seek.max));if(t>=+seek.max)pause();else animation=requestAnimationFrame(tick)}
+play.onclick=()=>{if(animation)pause();else{if(+seek.value>=+seek.max)seek.value=0;base=performance.now()-1000*(+seek.value);play.textContent='暂停';animation=requestAnimationFrame(tick)}};
+seek.oninput=()=>{pause();frame(+seek.value)};frame(0);
+</script></html>

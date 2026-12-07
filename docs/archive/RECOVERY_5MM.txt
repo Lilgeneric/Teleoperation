@@ -1,0 +1,47 @@
+最新结束状态：用户要求结束，can0/can1双臂七关节及两只夹爪均已失能并核验。10厘米、1:1参考映射及扳机夹爪配置已保存，146项离线/虚拟CAN测试通过；本轮Quest A按键未到达控制程序，实机跟随未验收通过。停止标志.state/stop_live保留，禁止自动重启。
+
+OPEN NERO 接触解除后的恢复结果：5毫米保护入口
+
+当前结果
+用户已确认桌面接触解除、非手持支撑稳固、双手退出活动范围。
+面向机器人左侧can1已使能；连续8秒283次被动采样中，整臂状态0、err_code0、七关节全部使能、无驱动报警。
+相对本次保持目标的最大关节差约0.010度、最大末端差约0.0255毫米。
+控制进程已退出，固件保留当前位置目标。没有后台Quest跟随程序在运行。右臂can0未操作。
+
+使能过程中的状态10
+本次发送一次使能并保持刚读取的相同关节位置，没有发送测试位移轨迹。
+启动阶段出现过状态10（官方定义“其他异常”），程序立即停止发帧，原始失败记录保留。
+随后没有发送清错、复位或再次使能，仅被动采样即看到状态恢复为0；再做8秒连续被动核验及10秒目标预览。
+状态10的具体原因尚未确定。没有修改核心控制逻辑去忽略状态10；以后再次出现仍会中止当前会话。
+数据来源：data/live_can1_20261109_074118_1708959/manifest.json；reports/post_enable_passive_can1_20261109_074337.json。
+
+目前如何通过Quest控制
+1. 唤醒Quest和右手手柄，完成头显内的边界确认，保持追踪应用在前台、手柄可被追踪。
+   无线ADB192.0.2.102:5555已核验，预览收到46帧位姿并出现READY；之后输入中断，最后检查头显为Asleep。
+   因此“无线连接已连接”不代表持续有追踪输入。
+2. 在本机终端运行（此次不要加--print-config）：
+
+cd /home/generic/projects/Teleoperation
+./scripts/start_quest_control.sh --channel can1 --workspace-mm 5 --headset-mode desktop --execute
+
+3. 等待Quest input READY。先松开右手A，再按住A，向有净空的单一方向缓慢轻移手柄；松开A保持。
+   右手B同样停止跟随；需要再次松开A再按下才继续。程序不控制夹爪。
+   若看到WAIT_INPUT/WAIT_RELEASE或故障信息，按其含义处理，不能一直按A期待自动恢复。
+4. Ctrl+C结束程序后仍保留使能HOLD，不等同于失能。不要手托已使能的机械臂。
+
+当前限制
+只开放can1的5毫米保护范围、约1度关节偏移、3毫米/秒TCP、约1度/秒关节速度、3%控制器速度和0.15位移增益。
+10厘米范围没有重新确认净空，因此仍被拒绝；原脚本默认100毫米，必须显式传入--workspace-mm 5。
+本次没有重新进行Quest驱动实机位移的验证；仅核验了使能、位置稳定及无线位姿预览。
+现有模型没有桌面、外部支撑或线缆的完整碰撞几何；球形位移范围不能替代障碍物检查。
+
+记录与出处
+汇总：reports/contact_removed_recovery_5mm.json
+被动核验：reports/post_enable_passive_can1_20261109_074337.json
+Quest预览：data/live_can1_20261109_074434_1709696/
+HOLD凭据已更新为本次使能会话，旧的碰桌前原点不再用于本次续控。
+核心保护的118项离线/虚拟CAN回归在前次修复通过；此次核心代码未改动，另完成单次使能保护虚拟CAN检查和当前配置/凭据检查。
+官方状态码与使能定义：
+https://github.com/agilexrobotics/pyAgxArm/blob/d90e234ba8e408cfa964b38aa9120b3131fc9f85/docs/nero/nero_api.md
+官方V112及后续固件使能实现：
+https://github.com/agilexrobotics/pyAgxArm/blob/d90e234ba8e408cfa964b38aa9120b3131fc9f85/pyAgxArm/protocols/can_protocol/drivers/nero/versions/v112/driver.py

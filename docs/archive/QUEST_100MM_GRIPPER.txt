@@ -1,0 +1,59 @@
+最新跟随预设已更新为：can1、300mm、按 A 跟随；当前操作请先看 QUEST_300MM_A_FOLLOW.txt。下方保留先前配置说明。
+
+最新修复：硬件查询确认can1夹爪为100毫米行程；84.836毫米为正常反馈。跟随入口已统一采用100毫米反馈、规划及发送范围，94项相关回归通过；没有进行校零或实机开合。
+
+最新结束状态：用户要求结束，can0/can1双臂七关节及两只夹爪均已失能并核验。10厘米、1:1参考映射及扳机夹爪配置已保存，146项离线/虚拟CAN测试通过；本轮Quest A按键未到达控制程序，实机跟随未验收通过。停止标志.state/stop_live保留，禁止自动重启。
+
+OPEN NERO：10厘米范围、1:1位移与扳机夹爪跟随
+
+启动命令
+cd /home/generic/projects/Teleoperation
+./scripts/start_quest_follow.sh --execute --headset-mode worn --duration 600
+
+先佩戴并唤醒Quest与右手柄，完成原地边界设置，保持追踪应用在前台。
+如果头显仍显示“划定游戏区移动边界”，固定位置遥操可按界面选择“切换成原地边界”，完成后续确认后再回到追踪应用。
+必须等到Quest input READY，先松开A，再按住A，缓慢朝有净空的方向移动。
+右手食指扳机：捏紧闭合、松开张开；只有按住A时才更新夹爪，松A或按B后机械臂与夹爪都保持。
+程序退出仍保持使能。该入口仅控制can1（面向机器人左侧），不是双臂并行控制。
+
+有效参数
+活动范围：相对本次HOLD凭据原点，TCP硬限制半径100毫米；目标有10%边界余量，仍受关节/姿态限制。
+位移增益：1。手柄移动20毫米，理想末端目标同样移动20毫米。
+末端命令线速度上限：50毫米/秒。
+末端命令线加速度上限：100毫米/秒²。
+关节速度上限：10度/秒；关节加速度上限：30度/秒²；控制器速度比例10%。
+夹爪宽度0～100毫米，命令速度上限5毫米/秒、加速度上限20毫米/秒²、夹持力参数1牛。
+连续跟随适用上述规划限制；松键、输入中断或故障停止优先保持，不承诺停止过程仍与手柄加速度一致。
+
+“与Quest速度、加速度一致”的实际含义
+本例程采用固定参考坐标变换下的1:1位置映射，因此未受限的理想目标速度、加速度与手柄相同。
+真实机械臂还存在通信/采样/电机响应延迟、逆运动学和速度/加速度限幅；这不是完全实时的等速等加速度保证。
+例如手柄达到200毫米/秒时，本配置仍最多输出50毫米/秒的末端命令，会发生跟随滞后。
+控制器10%的内部速度设置还可能进一步限制实际跟随；软件命令上限不等于测得的机器人速度。
+要判断真实速度/加速度的一致程度，需要对手柄和机器人反馈按时间对齐测量；当前没有完成该误差标定。
+
+命令行修改示例
+只查看配置，不访问硬件：
+./scripts/start_quest_follow.sh --execute --print-config
+调整线速度与线加速度（单位分别为毫米/秒、毫米/秒²）：
+./scripts/start_quest_follow.sh --tcp-speed-mm-s 30 --tcp-accel-mm-s2 60 --execute
+调整夹爪速度和力：
+./scripts/start_quest_follow.sh --gripper-speed-mm-s 3 --gripper-force-n 0.5 --execute
+本次只控制机械臂、不控制夹爪：
+./scripts/start_quest_follow.sh --no-gripper --execute
+暂不戴头显的桌面模式：将--headset-mode worn改为--headset-mode desktop；仍必须完成Guardian、保持应用前台和有效追踪。
+
+实现与记录
+主程序 scripts/nero_safe_teleop.py；入口 scripts/start_quest_follow.sh；夹爪规划与故障解码 scripts/nero_gripper.py。
+夹爪驱动反馈0x2A8加入CAN新鲜度检查，超过200毫秒暂停目标；超过500毫秒锁定当前会话。
+夹爪故障位锁存，缺失/NaN/越界扳机值拒绝执行；夹爪跟随误差超过10毫米会停止当前会话。
+发送保护只在明确作用域内放行精确宽度/力的0x159帧，不放行夹爪校零、复位或额外使能。
+所有夹爪目标与反馈宽度写入events.jsonl，含Quest序号、扳机值、力参数，可随现有采集脚本保留。
+已有146项离线/虚拟CAN回归通过；真实跟随联调结果以最新报告为准，不能用未按A的等待窗口冒充动作验证。
+
+出处
+官方QuestArmTeleop将rightTrig/leftTrig用于夹爪输入：
+https://github.com/agilexrobotics/QuestArmTeleop/blob/145b80360cf2c5f2e63179086d0aab2cb563826c/src/oculus_reader/scripts/pub_delta_pose.py
+本实现使用直观的“扳机捏紧=合拢”映射，且加入A/X共同保持开关，并非原仓库的无条件夹爪发布行为。
+官方夹爪SDK：move_gripper_m的宽度单位米、force单位牛；get_gripper_status返回宽度/力/驱动状态。
+https://github.com/agilexrobotics/pyAgxArm/blob/d90e234ba8e408cfa964b38aa9120b3131fc9f85/docs/effector/agx_gripper/agx_gripper_api.md

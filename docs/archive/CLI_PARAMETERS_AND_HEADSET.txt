@@ -1,0 +1,166 @@
+最新跟随预设已更新为：can1、300mm、按 A 跟随；当前操作请先看 QUEST_300MM_A_FOLLOW.txt。下方保留先前配置说明。
+
+最新结束状态：用户要求结束，can0/can1双臂七关节及两只夹爪均已失能并核验。10厘米、1:1参考映射及扳机夹爪配置已保存，146项离线/虚拟CAN测试通过；本轮Quest A按键未到达控制程序，实机跟随未验收通过。停止标志.state/stop_live保留，禁止自动重启。
+
+最新覆盖说明：已确认接触解除并恢复can1使能；8秒被动核验状态0/无驱动报警。仅恢复5毫米入口，必须显式--workspace-mm 5；100毫米范围继续关闭。Quest需唤醒并保持追踪应用前台。请优先阅读 RECOVERY_5MM.txt。以下较早的“仍失能/仍暂停”状态为历史记录。
+
+最新状态更新：用户明确确认环境安全并授权失能后，已于2026-11-09执行can1单次七关节失能。已确认七关节均为false、所有驱动状态字0x00；整臂状态6表示抱闸未打开。仅发送0x471/0801000000000000一次，没有清错、复位、运动或重新使能。仍待确认桌面接触解除及非手持支撑，can1运动入口继续暂停。
+报告：reports/operator_disable_can1_20261109_072742.json
+
+当前覆盖说明（2026-11-09）：can1（面向机器人左侧）第7关节碰撞保护0x70，用户已确认腕部/夹爪压着桌面。该通道运动入口已暂停。下面的历史启动/清错/使能示例不能用于当前接触状态；请先阅读 COLLISION_FAULT_RECOVERY.txt。不得通过关闭碰撞保护或删除暂停配置来重试。
+
+Quest / OPEN NERO：命令行调参、1:1跟随与头显摆放
+更新：2026-11-09
+项目：/home/generic/projects/Teleoperation
+
+本轮已接通命令行参数；仅修改软件、离线校验与虚拟CAN测试，没有访问或控制机器人/Quest。
+此前已验证的实际低速配置不变。更高速度、gain=1的实际速度同步，以及新的头显摆放方式，
+本轮没有重新进行实机验收。软件允许输入某个上限不等于已验证的硬件运动能力。
+
+1. 直接在命令行设置
+
+完整示例，先纯离线打印实际参数：
+
+  cd /home/generic/projects/Teleoperation
+  ./scripts/start_quest_control.sh --channel can1 \
+    --workspace-mm 100 --joint-range-deg 30 \
+    --tcp-speed-mm-s 3 --joint-speed-deg-s 1 \
+    --joint-accel-deg-s2 5 --controller-speed-percent 3 \
+    --translation-gain 0.15 --input-timeout-ms 300 \
+    --headset-mode desktop --print-config
+
+  --print-config：只校验/打印有效参数，不连接ADB/CAN、不改变头显唤醒状态。
+                  即使同时给--execute，也只打印；不检查实机执行前提。
+  --preview：读取真实Quest及机械臂反馈，只生成拟发送目标，不使能、不发送运动目标。
+  --execute：真正允许手柄控制；A/X按住跟随，松键保持，B/Y保持，Ctrl+C退出。
+
+把上例末尾--print-config换成--preview可观察真实输入；需要实际执行时换成--execute。
+一次只运行一个执行器。面向机器人左侧为can1/右手A，右侧为can0/左手X。
+省略参数就使用默认值，默认模式仍为预览。
+
+参数                     单位/范围                       当前入口默认
+--workspace-mm           整数mm，5..100                  100
+--joint-range-deg        单关节相对原点偏移，0.1..30°    >5mm档30°；5mm档约1°，且不能高于1°
+--tcp-speed-mm-s         mm/s，0.1..100                  3
+--joint-speed-deg-s      °/s，0.01..30                   约1
+--joint-accel-deg-s2     °/s²，0.1..150                  约5
+--controller-speed-percent 控制器百分比，整数1..100       3
+--translation-gain       平移倍率，0.01..1               0.15
+--input-timeout-ms       接收超时ms，50..300              300
+--headset-mode           desktop或worn                   desktop
+--duration               运行秒数，1..600                120
+
+范围从原始记录起点计算，松键或接续运行不会累计扩大原点。正常目标保留10%边距，
+100mm硬半径下理想目标通常在约90mm处开始饱和；实际仍可能先触发关节或可达性限制。
+--joint-range-deg可进一步收紧关节范围，不能突破URDF关节极限。
+超时调得过短会因无线包间隔而频繁保持；加长超时不是提速办法，接口上限仍为300ms。
+不提供关闭碰撞/超时检查或MIT快速模式的命令行开关。
+
+设置只对本次进程生效，下次省略时恢复默认。每次会话manifest.json保存全部生效参数和单位。
+代码顶部常量仍可作为启动默认值修改，命令行显式参数优先。
+自动回放/返回只允许原来已验证的低速参数，不会继承提高后的手动Quest速度配置。
+
+2. 怎样接近与手柄同速
+
+当前控制是相对位置跟随。每次新按下A/X，记录手柄与机器人当前起点；理想平移目标为：
+
+  p_target(t) = p_robot_start + gain * R * [p_hand(t) - p_hand_start]
+
+R是该次按键建立的坐标旋转。追踪坐标稳定、没有触发任何限制时：
+
+  v_target(t) = gain * R * v_hand(t)
+
+所以--translation-gain 1使理想平移位移与速度尺度为1:1。
+原默认0.15只给15%的理想位移，除此之外还有3mm/s的TCP限速和约1°/s关节限速。
+仅把gain改成1，保留3mm/s限速，并不能跟上50mm/s的手柄运动。
+
+例如计划缓慢移动手柄、速度不超过约50mm/s，可先用以下较高参数做离线核对：
+
+  ./scripts/start_quest_control.sh --channel can1 --workspace-mm 100 \
+    --translation-gain 1 --tcp-speed-mm-s 50 \
+    --joint-speed-deg-s 10 --joint-accel-deg-s2 30 \
+    --controller-speed-percent 10 --headset-mode desktop --print-config
+
+这些数值只是设置示例，本轮没有真实执行或验证这组速度。
+可以先换--preview检查输入和拟目标；实机提高速度应分阶段评估，不能直接把百分比100当作同步。
+
+达到实际近似同速还需要：
+  手柄速度不超过TCP限速、所需关节速度/加速度不超过限制；
+  目标处在工作空间和URDF可达范围内，远离奇异姿态；
+  控制器自身速度百分比和普通MOVE_J内部规划允许跟上；
+  追踪应用前台、稳定追踪，以及可接受的通信与控制延迟。
+
+当前接口没有把手柄速度作为独立速度控制/前馈命令直接发送给机器人。
+无线ADB、离散采样、IK、位置目标滤波和真实电机响应均有延迟，无法保证每个时刻完全等速。
+如果触发限速，机器人可能滞后追赶位置目标；松开A/X会取消继续跟随，保持实际当前位置。
+若要确认实际跟随品质，需用关节反馈计算TCP速度，与手柄速度按时间对齐实测。
+目前只跟随平移，工具姿态固定；gain=1不表示已实现六自由度姿态/角速度1:1。
+
+3. 官方QuestArmTeleop的逻辑
+
+本机固定提交：145b80360cf2c5f2e63179086d0aab2cb563826c；同时核对了公开ros2分支。
+
+  头显APK -> OculusReader读取手柄矩阵/按键 -> pub_pose坐标变换 ->
+  pub_delta_pose相对位姿 -> arm_ik_pose_node求关节 -> ROS机械臂驱动。
+
+pub_delta_pose的核心是：zero_matrix * inverse(start_hand) * current_hand。
+该公式没有额外平移缩放项；可推得未饱和时理想相对平移尺度为1，且也映射旋转。
+它没有因此保证真实机械臂与手柄严格等速。control_rate_hz默认30Hz。
+
+要区分官方README描述和上游代码的按钮细节：
+  上游A会置flag=True并更新手柄参考，B清除flag；松开A后flag仍保留，继续发布目标。
+  因此是A开始/B停止的锁存逻辑；持续按A会反复刷新参考。
+  本机真实执行器采用A/X按住跟随、松开保持，沿用此规则操作本机入口。
+  官方原例程也发布扳机夹爪目标，本机当前Quest执行器仍未接入夹爪。
+
+原双NERO launch还配置auto_enable=true、fast_mode=true和can_left/can_right；
+本机保护执行器使用can0/can1、普通MOVE_J、有限速度与超时/碰撞拦截。
+不要混用两个执行入口来试图叠加速度参数。
+
+4. 是否需要一直佩戴头显
+
+不必始终戴在眼前。官方README描述挂在脖子上、双手拿手柄，并要求屏幕保持常亮、
+手柄在头显追踪视野内、坐标对齐且稳定。
+
+可以让双手只拿手柄，头显固定在稳定支架上，但头显仍需开机运行追踪APK并参与追踪。
+应让外部追踪摄像头朝向双手活动区域，避免摄像头/手柄被遮挡；重新摆放前先松开A/X。
+不能把头显关机或收起后，仍期望当前通路用单独的Quest2手柄输出稳定六自由度位姿。
+
+本机新增的两种模式：
+  --headset-mode desktop（默认）：临时使用Meta开发测试命令保持离脸时唤醒，退出时恢复传感器。
+  --headset-mode worn：不施加离脸保持唤醒覆盖，遵循系统接近传感器行为。
+
+首次授权、Guardian/活动边界或系统提示仍需在头显内确认；两种模式均不跳过这些界面。
+执行器仍要求Awake、追踪应用前台和新鲜位姿。只收到旧数据或系统抢前台时，不会继续跟随。
+本机曾实际观察到“头显放桌上后Asleep、应用STOPPED、按键无数据”；此前要求佩戴是为了
+完成提示并排除这个问题，并非Python读取手柄的逻辑必须验证头显戴在眼前。
+
+推荐操作：先戴上确认边界/权限，回到追踪应用；放稳头显、保证手柄可追踪；
+启动desktop预览，检查位姿/按钮稳定后再实际执行。新摆放方式仍需现场验证连续追踪稳定性。
+
+5. 修改与验证范围
+
+新增/修改文件：
+  scripts/nero_safe_teleop.py：每会话参数、单位换算、限速、白名单、倍率和头显模式。
+  scripts/start_quest_control.sh：统一用户参数入口。
+  scripts/start_safe_teleop.sh：先离线校验；help/print-config完全不连接设备。
+  checks/test_control_cli.py：参数透传、非法数值、隔离设备访问、理想倍率和离线限速轨迹。
+
+验证：原回归及新参数测试86项通过，另加3组高/低速离线IK轨迹通过，共89项。
+包含“带--execute同时--print-config仍无设备访问”的隔离检查。
+没有启动真实预览/执行，没有调用任何真实CAN/ADB操作。
+
+出处：
+官方README的佩戴、唤醒和视野要求：
+  https://github.com/agilexrobotics/QuestArmTeleop/blob/ros2/README_zh_CN.md#操作说明
+  https://github.com/agilexrobotics/QuestArmTeleop/blob/ros2/README_zh_CN.md#软件启动
+官方相对位姿与按钮代码：
+  https://github.com/agilexrobotics/QuestArmTeleop/blob/ros2/src/oculus_reader/scripts/pub_delta_pose.py
+官方位姿坐标变换：
+  https://github.com/agilexrobotics/QuestArmTeleop/blob/ros2/src/oculus_reader/scripts/pub_pose.py
+原始NERO启动参数：
+  https://github.com/agilexrobotics/QuestArmTeleop/blob/ros2/src/oculus_reader/launch/teleop_double_nero.launch.py
+Meta官方离脸唤醒与恢复命令：
+  https://developers.meta.com/vr/documentation/unity/meta-xr-operator/quest/#test-with-the-headset-off-your-face
+
+关于速度倍率的公式是对本机映射与官方相对位姿代码的数学推导；实际速度需实测，不是厂商保证。

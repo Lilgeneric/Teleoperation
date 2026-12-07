@@ -1,0 +1,82 @@
+Quest Wi-Fi 无线接入 OPEN NERO
+项目目录：/home/generic/projects/Teleoperation
+
+日常双臂遥操
+  ./scripts/quest_session.sh teleop --transport wifi --arms both --site-clear --rotation
+  同时采集时把 teleop 换成 record。独立检查输入用 ./scripts/quest_session.sh input-status。
+  首次接入或头显完全重启后，先在头显连好实验室 Wi-Fi，插上头显 USB 并允许调试，运行 ./scripts/quest_session.sh wifi。序列号核验通过后拔掉头显 USB。
+  当前地址由程序保存到 config/quest_wifi.json。地址、无线重连与启动说明见 QUEST_SESSION.txt 的“无线日常启动”。
+
+以下为 2026-11-08 旧版 ROS 非运动采集的验收记录，文中的 IP 为当时的地址。
+
+当前连接
+  Quest 2 序列号：QUEST_USB_SERIAL
+  Quest 无线端点：192.0.2.100:5555
+  电脑 Wi-Fi 地址：192.0.2.103，当前出站接口 enp3s0。
+  已通过无线端点核对序列号，路由直接经过当前局域网 Wi-Fi。
+  用户已拔下 Quest 的 USB 线；验收起始 ADB 列表仅有该 IP:5555。
+  三个 Reader 均显式选择同一无线端点，不回退到 USB。
+  NERO 的 USB-CAN 与三路相机保持原有数据连接。
+  当前仅记录/计算拟发送目标，机械臂命令执行端保持断开，未使能或移动机械臂。
+
+以后开始无线采集
+  戴上 Quest，确认已完成 Guardian 边界确认，追踪应用在前台，两只手柄唤醒。
+  执行：
+    cd /home/generic/projects/Teleoperation
+    ./scripts/start_wifi_dryrun.sh
+  脚本会按保存的 IP 重连 ADB、核验序列号，再执行现有非运动采集预检和启动。
+  Ctrl+C 结束。数据保存在 data/时间戳_随机后缀/。
+  manifest.json 中 quest_transport.mode=wifi，并保存所选 endpoint。
+
+只连接 Wi-Fi，不启动采集
+    python3 /home/generic/projects/Teleoperation/scripts/connect_quest_wifi.py
+  配置保存在 config/quest_wifi.json；其中只有地址、设备标识和网络信息，没有密码。
+  如果路由器给 Quest 分配了新 IP，可在头显 Wi-Fi 详情中读取后执行：
+    python3 /home/generic/projects/Teleoperation/scripts/connect_quest_wifi.py --ip 新的IPv4地址
+
+Quest 完全重启之后
+  官方流程通常需要重新通过 USB 开启 TCP 模式。
+  用 USB 接回这台电脑，在头显中允许调试，然后执行 connect_quest_wifi.py。
+  脚本会自动读取 Quest 的 wlan0 地址、执行 adb tcpip 5555、连接并核验序列号。
+  连通后可以拔掉 Quest USB 线；正常会话重连无需重复插线。
+  主机与 Quest 仍须在能够互通的同一局域网。
+
+本次最终无线验收
+  报告：reports/quest_wifi_integration.json，passed=true。
+  数据：data/20261108_221614_5f7cf8/
+  全部为实时硬件输入，没有回放。
+  共同采集区间 17.462 秒；所有输入流保持新鲜的连续验证区间 15.148 秒。
+  VR 左右手柄位姿和按键各 551 条，ROS 平均接收约 26.39 Hz。
+  三路 RGB 各 176 张，320x240，约 10 Hz。
+  双臂状态各约 1100 条，50 Hz。
+  两臂全部关节使能反馈始终为 false，CAN 审计仅固件查询，所有节点正常退出。
+  以上是这次短时测试的接收频率；没有测量端到端延迟或长期无线稳定性。
+  软件改进：只读取最新追踪标签，避免传输无关系统日志及回读整段历史缓存。
+  验收会检查各输入持续更新，旧累计帧数不会作为仍在追踪的证据。
+  Guardian 提示会影响前台追踪；出现提示时，在头显内完成确认并返回追踪应用。
+
+重跑验收
+    source /home/generic/projects/Teleoperation/activate_quest.sh
+    QUEST_IP=192.0.2.100 python /home/generic/projects/Teleoperation/checks/full_dryrun_smoke.py
+  保持佩戴到验收结束。最长等待 120 秒；所有输入需持续新鲜更新 15 秒，且公共区间至少 10 秒。
+  最新通用结果写入 reports/full_dryrun_smoke.json。
+
+恢复 USB 模式（需要时）
+  停止采集，在无线仍可访问时执行：
+    /home/generic/projects/Teleoperation/scripts/adb.sh -s 192.0.2.100:5555 usb
+    /home/generic/projects/Teleoperation/scripts/adb.sh disconnect 192.0.2.100:5555
+  接回 Quest USB，确认授权，执行 unset QUEST_IP，然后使用 scripts/start_dryrun.sh。
+
+官方出处
+  AgileX 仓库 Wireless Connection：
+    https://github.com/agilexrobotics/QuestArmTeleop#wireless-connection
+  Android 官方 ADB 文档，初次 USB 连接后使用 Wi-Fi 的流程：
+    https://developer.android.com/tools/adb
+  本项目的自动发现/重连、QUEST_IP 选择、非运动启动及录制标注是本地适配。
+
+连接超时排障补充
+  本轮确认 Quest 实际地址已由 192.0.2.104 变为 192.0.2.100。
+  脚本不会通过扫描局域网猜测哪台设备是 Quest；没有 USB 或已验证端点时，不能确认旧 IP 的身份。
+  接回已授权 USB 后运行 connect_quest_wifi.py，会读取真实 IP 并更新配置。
+  新增目标 TCP 端口预检及 adbd 重启的短暂拒绝连接重试。
+  当前无线端点已恢复并通过序列号核验和启动预检；详情 reports/quest_wifi_reconnect.json。

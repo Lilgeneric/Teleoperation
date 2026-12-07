@@ -1,0 +1,142 @@
+Quest 2 与 OPEN NERO 本机操作（2026-12-03）
+目录 /home/generic/projects/Teleoperation。统一入口自动加载本机 Quest/ROS/Pinocchio 环境。
+
+当前绑定，以人面向机器人为准
+右手 A → 右臂 can0，右食指扳机收爪；左手 X → 左臂 can1，左食指扳机收爪。
+松开 A/X 保持，重新按下时取当时的手柄和实测 TCP 为锚点。右 B 或左 Y 使该侧保持。
+本说明取代旧文档中的交叉手映射。历史样本保留录制当时的绑定。
+
+现场配准
+统一入口在 Quest Browser 里运行本机页面，点击「进入手柄追踪」，如系统询问则允许本次沉浸式追踪。在 local-floor 空间获取 gripSpace 和头显位姿；页面隐藏、手柄仅有模拟位置或重新定中心时中止该次跟随。数据经 USB/ADB 或 Wi-Fi/ADB 反向端口回传。旧 APK 的 l/r 数据相对于头显，不能用于颈挂时的房间方向标定。
+两侧底座分别保存一个从操作者坐标（右、上、后）到本臂基座的旋转矩阵。
+默认是第一人称遥操。每帧同时读取头显和两手柄，先求 inverse(房间中的头显位姿) × 房间中的手柄位姿，再与按下 X/A 时的相对位姿作差。人体与双手一起走动、转身或俯仰时，共同的刚体运动会抵消。按 --rotation 时，转腕也在同一个头显参考系计算。记录保留房间原始位姿，回看按记录的控制参考系还原手柄轨迹。
+头显作为胸膛参考，.state/quest_heading.json 保存中立佩戴时头显相对人体正前、正右和正上的安装方向。保持头显与胸口的相对朝向；单独转头、颈挂设备晃动都会改变测得的手相对头显位姿。由颈挂换成头戴或佩戴角度明显改变后，结束遥操，运行 ./scripts/quest_session.sh align。自然朝前并保持身体和头显静止，两手胸前同高同深，右手按住 B 朝身体正前水平推 15 cm，停半秒，在终点松 B。
+安装标定可以跨站位和追踪空间使用，走动或转身时可继续按住本侧键。房间重设、真实头显位姿丢失或同帧姿态异常时程序保持；等追踪恢复，两手松键，再按本侧键从实测末端重新接手。两个控制进程共用输入服务识别的追踪连续区间。
+第一人称复验记录：reports/quest_first_person_20261203_104807.json 为真实头显与手柄零输出预演，reports/quest_first_person_field_20261203_105054.json 为换站位后 4 mm 限幅的双臂实机编码器结果。
+原房间映射的历史记录见 reports/quest_heading_20261203_095643.json 和 reports/quest_heading_field_20261203_100838.json。
+两臂共享 config/quest_translation.json 中的平移符号。left_right 对应操作者左右，up_down 对应上下，forward_back 对应前后。1 表示沿原标定方向，-1 表示反向。本站三项均为 1。面向立柱时，向前推手对应立柱坐标 −X，手向右移对应 +Y，向上抬手对应 +Z。手动调整时先松开 X/A 并停止遥操，只切换需要反转的那一项，保存后启动新会话。转腕使用独立的姿态标定。
+
+
+当前已保存的 config/quest_axes.json 使用胸前横轴和重力定向（method=dual_nero_gravity_chest_span_v1）。依据为两手同按 42 帧、1.94 秒，水平跨度约 24.1 cm，各帧横轴相对中位方向最大偏差 0.69°。该历史数据描述安装标定。当前会话前方取自右 B 标记的前推。三段动作在追踪间断时未能连续录全；模型六向检查和实机六向运动验收分别记录。
+已知安装固定时，后续启动直接使用此配置。如需用六条真实位移重新配准，可运行下述 calibrate。标定失败会保留当前配置。
+第一次配准或更改安装后
+cd /home/generic/projects/Teleoperation
+./scripts/quest_session.sh calibrate
+程序确认两臂关节失能，从 CAN 只读关节角。无需靠近机器人或按键。面向立柱，双手同高同深，相距约 30 cm，静止 2 秒。双手分别向各自外侧展开 15 cm、同时下移 15 cm、同时向胸前推出 15 cm。每段从上一段终点出发，用 1 秒移动、停稳 2 秒。
+程序分别识别六条有符号位移，核验手性及角残差，并以 Quest 房间重力对齐立柱。使用 config/dual_nero.xacro 中两侧固定安装旋转。can1 在操作者左侧，对应厂家 right_arm_joint；can0 对应 left_arm_joint。现场须与厂家正面安装一致。单臂基座 +X 近似朝上，+Z 近似朝本侧外方。
+配准后同时保存 reports/quest_strokes_*.json（各手各轴行程、角残差及双臂立柱坐标 FK）、原始 JSONL 和 config/quest_axes.json。头显安装标定由右 B 前推单独完成，同一佩戴方式可直接复用。左右腕各自转动时，平移方向保持固定。
+
+头显输入与遥操的启停
+直接启动 teleop 或 record，程序会按需启动独立的头显输入服务。同一次沉浸式会话中，切换遥操、采集、双臂或单臂，以及停止后重新启动，均复用该会话。冷启动时在当前头显页面选择一次「进入手柄追踪」。若主动退出沉浸式模式、浏览器被系统关闭或头显重启，按页面提示再次进入。
+头显重启后，接上已授权的 USB，可直接启动 teleop 或 record。主机等待 Android 就绪、恢复端口转发、唤醒显示并打开页面。看到「Quest 追踪页已显示」时，用右手柄指向「进入手柄追踪」，扣一下食指扳机。若已点击但仍在申请追踪，先查看头显的系统确认框。15 秒后页面会提供「重新载入追踪页」。终端出现「房间追踪已连接」且列出 left、right 后即可颈挂使用。用 input-status 可查看当前阶段。
+teleop 和 record 会自动在已登记的 Quest 上暂停 Guardian，并在接手前回读确认。如果头显正在显示边界确认窗，入口会先处理本场边界设置，再等待新的追踪帧。换到原画区以外时，选有净空、有足够光照、头显仍能看到手柄且主机连接可达的位置。暂停期间头显不再提示靠近原画区边缘。正常 stop、Ctrl+C 或定时结束后，程序恢复本场改动的开关。仅运行 input-start 或 input-status 不会修改边界。如需在整场遥操中沿用头显原设置，启动时加 --keep-quest-boundary。
+record 在相机就绪后直接开始录制，Quest 的连接、边界设置和追踪在后台准备。边界窗口出现或移动时暂时丢失追踪，相机与机械臂反馈继续按主机单调时钟写入，next 和 stop 仍可用。初次接手要有有效双手输入并满足启动检查。追踪中断后该侧机械臂保持，追踪恢复后松开左 X／右 A，再按住本侧按键，末端从当前实测位置接手。每条 manifest.json 的 quest_input_coverage 保存头显及左右手有效位姿帧数与超过 100 ms 的缺口，commands.jsonl 保存实际下发的指令。纯观测条目仍可回看。实机采集结束时状态码 2 表示已保存，但有效观测与实际动作未形成共同时间段。
+
+./scripts/quest_session.sh boundary status
+./scripts/quest_session.sh boundary restore
+
+第一条读取已登记头显的开发者边界开关。若会话被强制杀掉，或结束时头显已断连，重新连接后用第二条开启边界并回读确认。边界切换使用本项目 .tools/metavr/bin/metavr（Meta VR CLI），仅作用于头显。
+短暂断线时页面保留 WebXR 会话并重连，输入服务会在同一 ADB 设备重新在线后恢复反向端口。真实头显帧超过半秒未更新，或相邻有效头显位姿发生大幅跳变时，输入服务会开辟新的追踪连续区间；实时控制在新按键锚点上恢复。等本侧手柄重新被追踪，松开本侧 A/X 后再按住，从此时的手柄和实测末端重新接手。旧版页面缺少房间标识时，须进入当前版本追踪页。WAIT_INPUT 的 age 表示最近一帧到现在的秒数，offset_from_start 表示实测关节最大角度变化和末端位置相对启动点的距离。teleop 先等待真实房间位姿和两只手柄，record 先开始录制。两种模式都在有效输入就绪后才允许机械臂接手，等待期间 Ctrl+C 或 stop 均可退出。
+
+cd /home/generic/projects/Teleoperation
+./scripts/quest_session.sh input-status
+./scripts/quest_session.sh input-start
+./scripts/quest_session.sh input
+./scripts/quest_session.sh input-stop
+
+以上命令按需单独执行。input-status 查看实时状态和帧龄。input-start 可提前打开房间追踪页面。input 可监视追踪并保存逐帧输入，Ctrl+C 仅退出监视和结束本次日志。日常直接执行 teleop 或 record 即可，无需另开 input 终端。整场结束后先 stop 结束遥操，再用 input-stop 关闭主机输入服务并恢复头显接近感应。后台服务只保存短时帧缓存，遥操与采集仍按各自会话记录数据。
+
+常用命令（逐条按需要执行）
+本机网页工作台：./scripts/quest_session.sh dashboard
+浏览器打开 http://127.0.0.1:8765/，首先核对三个相机序列号和实时画面。打开工作台即显示相机；开始零输出预演可检查遥测、切条、保存与回看。实机采集选择“实机采集”，核实现场净空并点击开始，头显建立追踪后复用当前佩戴标定，按住本侧键接手。
+“保存本条并开始下一条”在连续会话内切换时间窗口。“结束并保存”结束会话并整理最后一条，机械臂沿用会话原有的保持行为。在记录库打开回看，核对三路图像、采样时长和共同时间覆盖。预演无实发运动指令，不计为带动力验收。工作台打开时命令行 record 可复用同一组三路相机，命令行会话仍由命令行 next/stop 操作。关闭网页只关闭显示；在工作台所属终端 Ctrl+C 会结束其采集进程并关闭相机。
+cd /home/generic/projects/Teleoperation
+./scripts/quest_session.sh teleop --arms both --preview
+./scripts/quest_session.sh teleop --arms both --site-clear
+./scripts/quest_session.sh teleop --arms both --site-clear --rotation
+./scripts/quest_session.sh record --arms both --site-clear
+./scripts/quest_session.sh record --transport wifi --arms both --site-clear --rotation
+./scripts/quest_session.sh next
+./scripts/quest_session.sh stop
+
+只复核水平小位移时，核实两臂周围净空后可使用下列命令。此测试关闭转腕与夹爪跟随，限定目标在启动点水平半径 4 mm、实测半径 5 mm 内，目标线速度上限 4 mm/s，关节相对起点 ±1°。分别检查前方和侧方时，可分两场启动，让每段都从测试圆中心起步。
+./scripts/quest_session.sh teleop --arms both --site-clear --commission-horizontal-mm 5
+
+next 和 stop 在同一主机另一个终端执行；当前终端 Ctrl+C 也会结束并保持。next 应在一条示教动作结束后使用。--arms 可为 can1、can0 或 both。record 单臂时另一侧仅记录反馈，从未下发的动作流自然为空。按住 A/X 才跟随食指，松扳机张爪，松键保持宽度。
+--site-clear 表示本轮计划路径内两臂、桌面、线缆及夹爪的净空已核实。模型只包含本臂已配置自碰撞对，控制循环未做双臂互碰和桌面碰撞检测。
+默认颈挂常亮；摄像头应能看到两只手柄和房间，执行 input-stop 时恢复 Meta 的接近传感器策略。实测须保持实际位置追踪和前台应用。--headset-mode worn 使用佩戴传感器正常行为。
+默认 --transport auto 会复用已有接收器。若上次使用无线，启动时先重新核实无线地址与头显序列号；地址变化时可从已授权的 USB 读取新地址。无线恢复失败且 USB 在线时会提示改用 USB，本场请保留线缆。首次启动优先 USB。显式 --transport wifi 要求无线验证通过。
+无线日常启动（Quest 与工作站连到可互通的局域网，确认机械臂现场净空）：
+./scripts/quest_session.sh teleop --transport wifi --arms both --site-clear --rotation
+把 teleop 换成 record 即可边遥操边采集。--transport wifi 会先验证头显序列号，切换空闲 USB 接收器并复用已有的无线追踪。新开浏览器沉浸会话时，在头显点一次「进入手柄追踪」。后续在同一追踪会话内重启遥操或采集，沿用当前页面。
+头显完全重启、换网或 IP 改变后，先让 Quest 连上 Wi-Fi，接回头显 USB 数据线并允许调试，执行 ./scripts/quest_session.sh wifi。看到 Wi-Fi 已连接且序列号已核验后即可拔掉头显线。若只改了 IP 且无线调试仍开着，也可直接执行 ./scripts/quest_session.sh wifi --ip 头显当前IPv4。用 ./scripts/quest_session.sh input-status 查看当前使用的传输、帧龄和手柄。Wi-Fi 短断时接收器会对原端点重连并复核身份；恢复追踪后松开 A/X 再按住接手。
+WebXR 追踪页走头显本机的 ADB 反向端口。若开机后头显还未加入局域网，保留 USB，选择工作站所在的 Wi-Fi，再执行 ./scripts/quest_session.sh wifi。无线 ADB 已核验后，如果终端仍提示 Horizon OS 系统向导在前台，请查看系统引导能否继续。遥操只在收到双手新帧后配置本场边界，确认边界回读和追踪仍就绪后才接手。可单独用 ./scripts/quest_session.sh input-start 唤醒并打开追踪页。
+若无线 ADB 已核验，头显仍只见 Wi-Fi 列表，且 input-status 报告“Horizon OS 阻止了浏览器启动”，说明系统尚未放行追踪页。先用 ./scripts/quest_session.sh stop 结束等待中的遥操，再检查 Meta 官方 USB 系统更新。
+在工作站的 Edge 或 Chrome 打开 https://www.meta.com/help/quest/software_update/，用 USB 数据线连接 Quest 2，按页面提示更新。若工具要求进入 USB Update Mode，完全关机后同时长按头显的电源键与音量减键，用音量键选 Sideload Update，按电源键确认，然后在电脑端选择设备。更新完成前保持 USB 连接。系统界面退出后，运行下方的输入复核。
+仅在官方更新不可用或更新后仍卡在系统界面时，考虑恢复出厂。先备份可读取的头显资料、确认能完成官方初始设置，并把头显充到至少 50%。恢复出厂会清除头显本地数据、应用、Wi-Fi 设置和调试授权。完全关机后同时长按头显的电源键与音量减键约 10–15 秒，看到启动菜单即松开。用音量键选 Factory Reset，按电源键确认，再选 Yes, erase and factory reset，按电源键执行。官方说明见 https://www.meta.com/help/quest/149134797159340/。
+恢复出厂后按 Meta 的 Quest 2 初始设置流程完成账号和 Meta Horizon 手机应用配置，恢复开发者模式。头显连入与工作站互通的 Wi-Fi，用 USB 接上工作站，在头显允许 USB 调试。未经恢复出厂时可以沿用已授权的 USB 调试。
+./scripts/quest_session.sh wifi
+./scripts/quest_session.sh input-status
+看到头显追踪页后点一次“进入手柄追踪”，松开 A/X，双手柄在视野内停约 5 秒。拔下头显 USB 线后再查 input-status，应显示 Wi-Fi、left 和 right，且帧号持续增加。此时再启动遥操。
+
+使能保持、停止、失能
+./scripts/quest_session.sh enable --arms can1 --site-clear
+./scripts/quest_session.sh stop
+# 先停遥操并稳固承托；按需要选择一个通道，分别失能并核验关节及夹爪
+.venv/bin/python scripts/nero_disable.py can1 --supported --gripper
+.venv/bin/python scripts/nero_disable.py can0 --supported --gripper
+独立 enable 仅使能关节并保持当前实测位置，夹爪随按键及扳机接手。需要确认当前姿态时，执行 ./scripts/quest_session.sh enable --arms both --preview，以只读方式检查夹爪反馈、关节和保持目标，无需打开头显。通过后可直接运行 teleop。stop 结束运行中的 session；默认不会让悬空手臂掉电。
+
+Wi-Fi、CAN 重连与只读排查
+python3 scripts/connect_quest_wifi.py
+# DHCP 地址改变且已知时，用 --ip 加 Quest 局域网地址；Quest 重启后，先接 USB 并允许调试
+sudo bash scripts/configure_can.sh can0 can1
+# 需要实际重启接口时，先停止遥操，再执行
+sudo bash scripts/configure_can.sh --restart can0 can1
+./scripts/check_connection.sh --channels can1 can0 --duration 2
+.venv/bin/python scripts/nero_limits.py
+# 新的 USB 拓扑或换过转接器时先核实物理通道，CAN 仅在控制停止后重新配置。
+
+速度和空间
+device 为统一入口的默认。可达且跟得上的运动按固定锚点平移 1 m/m。平移另乘操作者三轴符号，旋转使用头显到操作者的安装标定换基。50 Hz 循环从上一条下发关节位置起步，在关节余量、设备速度及编码器位置允许的范围内求解下一步平移和转腕。每步验证实际关节路径及配置的自碰撞对，再通过普通 MOVE_J 按固件 100% 比例提交。命令保留 0.003 rad 余量，实测关节按模型与设备硬边界检查。
+程序每次启动读设备限值。单步关节位移按该关节读回速度乘实测周期，TCP 单步位移按法兰线速度读回值乘实测周期，延迟周期最多计 20 ms。本台为 1 m/s，对应满周期最多 20 mm。关节指令相对最新编码器的领先量最多为该关节 40 ms 的行程。常规配置没有旧的 300 mm 球、50 mm/s、100 mm/s² 或关节 10°/s、30°/s² 整形。
+临时受限时执行可达的部分，扳机仍可控制。系统从本帧手柄和已接受的目标继续计算，停手会舍弃受限时多推的行程，反向即可向内接手。实际丢失追踪或 CAN 中断后，恢复时松开再按本侧键。驱动碰撞、硬限位或持续反馈丢失仍会停止运动。终端最后给出发生故障的通道、具体原因和日志路径。
+device 模式对七个关节分别约束。某个关节在指令边界继续受到向外请求时，IK 用其余可动关节求解可达的位移和旋转。events.jsonl 的 joint_limit_projection 记录处于上界或下界的关节。反向手势在下一次有效输入时重新求解，仍须满足碰撞、速度和反馈约束。
+七轴跟随时，IK 以上次关节指令为起点，移动期间让冗余自由度偏向本场实测起始姿态。偏离越多的关节，继续大幅转动的代价越高。接近奇异位形时增加阻尼。终端和工作台显示相对起点转角最大的实测关节。默认使用设备关节范围。有固定构型要求的重复任务可加 --posture-window-deg 60，工作台上对应「限制关节偏移至起点 ±60°」。这个范围以本场实测起点为中心，松键再按也沿用；超出范围的手势只执行可达部分。启用该选项会缩小部分末端位置和转腕的可达范围。外力推移超出窗口后重新接手，可以保持或向内恢复。
+受限后，当前可达位姿用作局部参考。手沿原路径往回移动时，程序逐步消除与按键锚点的偏差，平移和转腕分别计算，单次修正最多使用该次向内行程的 40%。手停下时修正量为零。时间过长而丢弃的目标会建立新的局部参考，后续从该处接手。
+双臂共用工作区。teleop 或 record 遇到驱动碰撞、实测硬越界等运动故障时，双臂停止跟随，本次会话锁定为只读。可用反馈与 Quest 输入继续记录，record 继续采集相机并支持 next 换条。stop、Ctrl+C 或指定时长结束会话；结束后退出码 3 表示本场发生过运动锁定。首个故障原因和主机单调时间保存在会话目录的 motion_inhibited.json，涉及的每条采集也在 manifest.json 标注。现场排除故障并核验驱动正常后，启动新会话并重新松键接手。
+
+启动前可用 ./scripts/quest_session.sh drives 被动检查两臂。带动力入口在启动时先检查所选臂的七个关节、夹爪和控制器；teleop 和 record 在等到头显、相机就绪后再次检查。已有驱动报警时，两臂都只观测。失能重新摆位后，正常启动会读取当前关节角作为新保持位置。
+
+若 drives 报告 can1 J1 0x30，表示关节已失能但驱动仍锁存碰撞和错误。先 stop 结束旧会话，查明并解除接触，确认本臂及夹爪失能、机械臂由非手持支撑承托、人员离开活动范围。此时可单次清除指定关节并回读：
+./scripts/quest_session.sh clear-collision --arm can1 --joint 1 --supported
+./scripts/quest_session.sh drives
+./scripts/quest_session.sh enable --arms both --preview
+三条命令分别执行单关节清错、双臂只读预检、当前姿态的零输出保持验证。按实际报警选择侧别和关节。清错后报警仍在或再次出现时，先检查机构、负载和线缆，再按厂家流程排查。
+
+device 模式使用同帧头显相对手柄位姿，按主机单调接收时间对平移和旋转分别平滑。慢动时抑制抖动，加快时提高截止频率（6–22 Hz）；手柄按钮和扳机独立采样。每次按键重新初始化滤波。关节起步和提速使用本次从设备读回的加速度；松键立即保持，反向时不越过当前目标。若计算中编码器更新，优先沿原关节线段缩短本次目标，重新检查碰撞、末端速度及反馈领先量。失去追踪、驱动报警及超时仍走既有保持流程。
+录制途中单路相机中断或帧龄超过 1 秒时，同样进入只读观测，继续保存其他可用数据流。离线回看显示锁定时刻、原因及 J1–J7 的实测和已下发角度。
+本机 device 配置下，100 mm 夹爪接受 −0.100 至 100.500 mm 的编码器反馈。全开余量是根据本机 can0 全开附近静止读数 100.287 mm 设置的软件判据。采集保留原始读数，保持和开合指令始终限制在 0 至 100 mm。两侧均使用当前位置接手，遇到此端点读数无需摆动关节或给夹爪校零。若读数持续超出上述范围或报告驱动故障，应先查对应通道的行程配置、夹爪机械状态和编码器。
+两台固件 1.22 实测读数见 reports/session_device_limits.json。关节 1–4 为 3.14 rad/s，5–7 为 3.92 rad/s，七关节加速度均为 5 rad/s²。法兰参数读回 1 m/s、1.5 m/s²、0.06 rad/s、0.4 rad/s²；不同指令模式下，法兰参数不能直接解释为 TCP 已实测的速度。夹爪行程 0–100 mm，力设为 1 N。
+baseline 复现历史的速度整形：300 mm 球（can0 为已有净空的 100 mm）、目标限幅在半径 90%、实测硬边界 100%；关节偏移 30°、TCP 50 mm/s 与 100 mm/s²、关节 10°/s 与 30°/s²、固件 10%。参数来自 start_quest_follow.sh，实际限幅在 nero_safe_teleop.py 的目标生成和 Envelope.step，控制器比例经 set_speed_percent 写入。baseline 的夹爪规划为 5 mm/s、20 mm/s²。
+
+数据及回看
+record 会显示 data/quest_.../episode_0001 的绝对路径。observations.jsonl 含按键、双手原始位姿、两臂关节与模型 FK 的工具 TCP、夹爪反馈、三路 JPEG 索引。commands.jsonl 仅收已发出的关节、TCP、夹爪目标与保持事件。原始逐帧 CAN 审计保存在父目录 can0/can1。每条 manifest.json 列出各流首末时间、更新率、最大间隔、有效下发及共同覆盖。动作和观测采用主机单调时钟；RGB 时间是主机收到完整帧的时间，未测得物理曝光同步。
+./scripts/quest_session.sh replay data/quest_20261202_094815_9ieh9bek/episode_0001
+xdg-open data/quest_20261202_094815_9ieh9bek/episode_0001/replay.html
+对新记录用终端打印的 episode 目录替换上面的样本目录。离线回看不会连接 CAN。HTML 可播放/拖动，展示三路画面及数据，还生成按臂的轨迹 PNG 和误差 JSON。速度、加速度在独立按键段内按 50 Hz 重采样，用九点二次 Savitzky–Golay 求导，丢弃边缘和长于 120 ms 的缺口。
+
+已经实际测到的基线
+data/quest_20261202_073346_km42r9ip/episode_0001 是改同侧映射前的 can1 记录。三路 RGB 各 622 帧、每路约 9.95 Hz，Quest 双手约 69.16 Hz，两臂反馈分别约 48.67/49.18 Hz。共 93 组实际关节及夹爪目标，全流共同覆盖 1.886 秒，结束原因为 can1 第 7 关节碰撞/驱动报警 0x70。
+基于该短片，三维 RMS（位置 mm / 速度 mm/s / 加速度 mm/s²）：手柄理想量到下发 23.67 / 47.05 / 331.71，相关峰延迟 260 ms；下发到反馈 1.87 / 4.95 / 69.26，40 ms；手柄到反馈 23.13 / 47.09 / 338.75，320 ms。有效分析 1.74 秒；这些相关峰受限速、短时长和碰撞影响，不能用于评价 device 配置。
+data/quest_20261202_074106_hkmoz_ra/episode_0001 为接触解除后沿 can1 单臂局部 +Z 的 5 mm 复核，局部 +Z 实测位移 5.14 mm。依据双臂安装模型，该方向接近侧向。原试验误标为向上，不能作为桌面竖直方向的验收。两条均可离线回看。
+
+2026-12-02 更新后的实机验收
+本次完整双臂样本目录为 data/quest_20261202_094815_9ieh9bek/episode_0001。
+./scripts/quest_session.sh replay data/quest_20261202_094815_9ieh9bek/episode_0001
+xdg-open data/quest_20261202_094815_9ieh9bek/episode_0001/replay.html
+两臂单独及双臂同时均已录制。当前场地只确认竖直方向；有支撑垫时，复现双臂实机验收请用
+./scripts/quest_session.sh record --arms both --site-clear --commission-up-mm 5
+这个参数以每臂本次接手位置为起点，沿房间 +Y / 立柱 +Z 检查最后关节路径和实测 FK。5 mm 现场净空对应最高 4 mm 目标，另 1 mm 为预留。常规 device 配置只在已确认所需工作空间净空时使用。常规默认无这个测试窗口。三段实物手势未取得连续的整组端点，当前采用胸前横轴和房间重力定向。
+单臂 can1 的原基线整形在反向时出现横向偏离，不能用它在狭窄通道里保证直线。更新后的检查处于最终下发之前。双臂设备配置复核时，实测向上 4.17 / 4.11 mm，最大侧偏 0.49 / 0.60 mm。可选旋转只做了离线坐标测试。
+完整测量与三条轨迹见 reports/QUEST_ACCEPTANCE_20261202.md、reports/quest_final_acceptance_20261202.json 和各 episode 的 replay_*.png。实际动作在双臂播放器约第 86–97 秒。两臂与夹爪在 09:52 已读回失能，独立输入服务已退出并恢复头显接近感应。

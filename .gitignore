@@ -1,0 +1,16 @@
+.venv/
+.envs/
+.state/
+.cache/
+.tools/
+reports/
+data/
+**/build/
+**/install/
+**/log/
+__pycache__/
+
+# Local hardware registration and session references
+/config/quest_wifi.json
+/config/held_sessions.json
+/.pytest_cache/

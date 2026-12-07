@@ -1,0 +1,72 @@
+最新覆盖说明：已确认接触解除并恢复can1使能；8秒被动核验状态0/无驱动报警。仅恢复5毫米入口，必须显式--workspace-mm 5；100毫米范围继续关闭。Quest需唤醒并保持追踪应用前台。请优先阅读 RECOVERY_5MM.txt。以下较早的“仍失能/仍暂停”状态为历史记录。
+
+最新状态更新：用户明确确认环境安全并授权失能后，已于2026-11-09执行can1单次七关节失能。已确认七关节均为false、所有驱动状态字0x00；整臂状态6表示抱闸未打开。仅发送0x471/0801000000000000一次，没有清错、复位、运动或重新使能。仍待确认桌面接触解除及非手持支撑，can1运动入口继续暂停。
+报告：reports/operator_disable_can1_20261109_072742.json
+
+当前覆盖说明（2026-11-09）：can1（面向机器人左侧）第7关节碰撞保护0x70，用户已确认腕部/夹爪压着桌面。该通道运动入口已暂停。下面的历史启动/清错/使能示例不能用于当前接触状态；请先阅读 COLLISION_FAULT_RECOVERY.txt。不得通过关闭碰撞保护或删除暂停配置来重试。
+
+CAN状态200ms超时：原因、修复和重试
+更新：2026-11-09
+项目：/home/generic/projects/Teleoperation
+
+用户错误：
+  FAULT / HOLD: arm status stale/fault: age=0.200992..., code=0
+
+含义：机械臂状态缓存超过200ms没有被及时更新，程序保护退出；code=0是当时的控制器
+错误码为0，不代表反馈时间有效。进程退出后继续按A不会恢复，需要重新启动。
+完整日志中已经收到14条A=true输入并发出16个目标，跟随很快被该保护打断。
+
+定位结果（只读测试，未发运动）：
+  两路CAN均UP、1Mbps，接口错误/丢包计数为0。
+  独立进程看到原始状态帧约5ms一帧，最长约11.8ms，套接字丢包为0。
+  大目标IK计算超过20ms周期后，旧循环在超时时使用零等待，没有给同一Python进程的
+  SDK接收线程足够处理时间，导致软件接收缓存积压；对照峰值达到约1.4s。
+  接收过滤单独使用不能解决这个争用，主要修复是忙循环也必须让出调度时间。
+
+已应用修复：
+  1. 每轮即使计算超时，也至少等待2ms，让CAN接收线程运行。
+  2. 仅在本进程接收套接字过滤所需反馈，降低解析负担；未更改控制器推送配置。
+  3. 检查每一组关节、状态、驱动帧的内核时间，防止不断到达的旧帧伪装成新反馈。
+  4. 保留原状态200ms、关节150ms的停止发目标阈值，短延迟进入WAIT_CAN保持。
+  5. 数据连续恢复新鲜200ms后，还必须重新观察到松开A/X，再按下才能继续。
+  6. 持续500ms失联、真实驱动/控制器故障或循环看门狗仍锁存退出。
+  7. IK结束、发送目标前再次检查反馈、停止请求和看门狗。
+  8. 空闲保持刷新从50Hz降至最多10Hz；松键、退出与故障保持仍即时处理。
+
+验证：
+  104项离线/虚拟CAN回归通过。
+  同样的大目标离线IK负载，修复后状态年龄峰值约10ms，无超过200ms的样本。
+  完整主程序18秒默认预览：646个拟目标，无暂停/故障，真实状态年龄最大约9.2ms。
+  这次没有执行真实运动，没有使能/失能/复位；预览只发送了固件查询。
+  真实Quest实机动作尚需操作员按键重试，未用模拟输入冒充真实遥操作验收。
+
+重试命令（真实执行，不是print-config）：
+
+  cd /home/generic/projects/Teleoperation
+  ./scripts/start_quest_control.sh --channel can1 \
+    --workspace-mm 100 --translation-gain 1 \
+    --tcp-speed-mm-s 3 --joint-speed-deg-s 1 \
+    --joint-accel-deg-s2 5 --controller-speed-percent 3 \
+    --headset-mode desktop --execute --duration 120
+
+维持此前确认的净空和停止手段，双手离开机械臂活动范围。
+确认Quest边界提示已完成、追踪应用在前台、右手柄醒着。
+等input READY，先松开A，再持续按住A，缓慢移动手柄约1cm，保持5至10秒观察。
+can1为面向机器人时的左侧臂。松开A或B保持；Ctrl+C退出，仍保持使能。
+3mm/s下移动1cm至少需要约3.3秒，关节限速还可能使实际速度更低。
+
+新提示：
+  WAIT_CAN / HOLD：反馈暂时不新鲜，已停止发新目标；先松开A/X。
+  CAN recovered：反馈已稳定；等input READY，松键再按才能跟随。
+  WAIT_RELEASE：A/X仍被按住，须先松一下再按。
+  FAULT / HOLD：持续失联或其他保护，进程已退出，需处理具体原因后重新启动。
+
+这次200ms是机械臂CAN状态保护，不是Quest的--input-timeout-ms；
+调大Quest超时不能修复CAN接收积压。无需通过失能、复位或反复重配CAN来解决本次软件问题。
+
+证据：
+  reports/can_feedback_fix_verified.json
+  reports/can_receive_yield_comparison.json
+  data/live_can1_20261109_054420_1679319/manifest.json（模拟输入+真实CAN、预览无运动）
+  checks/test_feedback_gate.py
+修改：scripts/nero_safe_teleop.py、scripts/nero_feedback.py、scripts/nero_readonly.py。

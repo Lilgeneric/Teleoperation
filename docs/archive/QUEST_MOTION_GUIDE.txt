@@ -1,0 +1,166 @@
+CAN接收修复更新：大IK计算超时也至少让出2ms；状态200ms/关节150ms过期立即WAIT_CAN保持，持续500ms仍退出。恢复后需重新松键再按，不自动续动。详见CAN_FEEDBACK_FIX.txt。
+
+本次100mm更新：Quest入口默认半径10厘米；用户已确认可见真实运动，当前程序已结束。
+参数手改、SDK和Quest命令、换头显步骤详见同目录 OPEN_NERO_Quest_常用命令与参数.txt。
+速度仍为3mm/s和约1°/s，倍率0.15；56项离线/虚拟CAN检查通过。
+历史1.5mm和5mm实测记录保留在下文；未实机验证所有方向100mm全行程。
+
+OPEN NERO / Quest 2：真实运动与采集操作说明
+更新：2026-11-09；项目：/home/generic/projects/Teleoperation
+
+1. 当前状态与已完成的验证
+
+两条机械臂都已真实使能并完成受限运动。停止跟随时保留位置控制。
+本轮控制程序已应用户要求退出，双臂仍使能保持，can1保留用户最后位置。程序退出、松键和HOLD均不等于失能。
+最后只读核验中 motion_status 仍为 1；按 SDK 枚举，这不是“成功到位”。
+2 秒被动采样中双臂关节变化不超过 0.006°，err_code=0；保留该状态和实际位置误差，
+本轮没有通过复位／失能清除这个标志，亦未确定该标志持续的具体原因。
+保留已准备的支撑／承接垫；正常结束时不要通过直接断电或失能来停放悬空机械臂。
+官方 SDK 明确说明 disable/reset 可能导致抬起的臂立即下落，电子急停是阻尼下降。
+
+用户通过两次独立夹爪开合确认的对应关系（按人面向机器人观察）：
+  看到的左侧臂：can1；右手手柄 A 跟随、B 保持。
+  看到的右侧臂：can0；左手手柄 X 跟随、Y 保持。
+夹爪辨识已完成：每只夹爪约 20 mm 开合并返回，命令力 1 N；未发送臂关节运动帧。
+
+实测结果：
+  自动模拟输入 → 真实 can0：610 个目标；末端位移 1.515 mm；返回误差 0.014 mm。
+  自动模拟输入 → 真实 can1：646 个目标；末端位移 1.525 mm；返回误差 0.029 mm。
+  真实 Quest → 真实 can1：407 个关节目标，304 条 A=true 原始输入，3 次松键保持。
+  这轮到达 5 mm 测试边界后停止跟随；控制器未报告故障，没有失能或复位。
+  随后执行有限向内返回，实际末端回到原起点约 0.030 mm 内。
+  保护回归：41 项通过，使用虚拟 CAN 和离线模型；未在测试代码中打开真实 CAN。
+
+2. 现在怎样用 Quest 控制
+
+目前采用单臂、小范围调通配置；一次只运行一个运动入口。
+先确认底座、支撑及周围空间维持本次测试状态，手离开机械臂／夹爪工作范围，
+独立电源停止手段仍可从范围外触及。
+
+先做目标预览（不发机械臂或夹爪控制帧）：
+  cd /home/generic/projects/Teleoperation
+  ./scripts/start_quest_control.sh --channel can1 --preview --duration 120
+省略 --execute 时也默认预览。本机已在电机保持状态下验证预览发送控制帧为零。
+
+真实控制你看到的左侧臂：
+  cd /home/generic/projects/Teleoperation
+  ./scripts/start_quest_control.sh --channel can1 --execute --duration 120
+
+真实控制你看到的右侧臂（先结束上一条控制程序）：
+  ./scripts/start_quest_control.sh --channel can0 --execute --duration 120
+
+操作顺序：
+  a. 戴上／唤醒 Quest，完成 Guardian／活动边界提示，关闭系统菜单，回到追踪应用。
+     脚本使用临时 Meta 开发测试保持唤醒功能，退出时恢复；它不会替你确认边界。
+     头显仍被系统界面挡住时，程序显示 WAIT_INPUT 并保持，不跟随。
+  b. 唤醒相应手柄，先松开 A 或 X，等终端显示 input READY。
+  c. 手柄静止，按住 A（can1）或 X（can0），建立相对起点，再缓慢移动手柄。
+     当前平移倍率为 0.15：手柄移动 10 mm，理想末端移动约 1.5 mm。
+     初始手柄局部坐标轴对应当前 TCP 局部坐标轴；还未做整机 VR 世界坐标外参标定。
+  d. 松开 A/X 就保持当前位置；B/Y 也触发保持，之后须松开启动键再重新按住。
+  e. Ctrl+C 或时长到期退出程序，电机保留位置控制。退出后按键不会继续驱动机械臂。
+
+当前仅跟随平移，工具姿态固定；Quest 扳机没有接入夹爪控制。
+夹爪开合辨识程序与 Quest 遥操程序分开，辨识成功不代表扳机已经控制夹爪。
+
+3. 当前运动限制与停止
+
+  当前>5mm档每关节相对原始起点：最多30°，仍受URDF实际关节限位约束。
+  Quest入口默认TCP半径100mm，可用--workspace-mm选择5..100mm；反复松键和重启接续不累积扩大范围。
+  关节命令速度：最多约 1°/s；加速度约 5°/s²。
+  TCP 命令速度：最多 3 mm/s；普通 MOVE_J，控制器速度设置 3%。
+  VR 接收数据过期 300 ms、应用失去前台／休眠、CAN 反馈过期、驱动故障、
+  执行循环超时或位置边界触发时停止跟随，保持并要求明确重新启动。
+
+这些是本机新增软件保护，不是安全认证的独立急停，也不保证真实机构绝无超调。
+碰撞检查只涵盖原例程配置的部分自身碰撞对，未建立桌面、环境和双臂之间的完整模型。
+当前起始姿态接近伸展，关节极限与可达性可能使某些方向的实际位移比理想值更小。
+几毫米运动通常不易肉眼判断；终端 observed_delta 和反馈日志用于核对实际变化。
+
+另一个终端请求运行中程序保持并退出：
+  touch /home/generic/projects/Teleoperation/.state/stop_live
+停止标志会阻止下次启动；程序不会自动清除，也不会自动失能。
+确认停止原因和现场条件恢复后，再由操作员明确清除该文件并重新启动。
+此前5mm测试已返回过起点；本轮100mm测试结束时保留用户最后位置，没有自动返回。
+
+4. 三路 RGB、VR、双臂状态与执行动作采集
+
+本次真实 Quest 运动的完整切片已保存：
+  /home/generic/projects/Teleoperation/data/capture_real_quest_20261109_003400/
+公共时间段 13.461 s：三路 RGB 各 136 张、320×240、10 Hz；
+双手 VR 位姿／按钮约 50 Hz；双臂关节、TCP、状态约 50 Hz；实际目标 407 个。
+首尾 JPEG 校验通过。没有深度图，没有任务成功标签。
+
+  observations.jsonl：观测双臂状态、VR 和 RGB 帧索引。
+  control_events.jsonl：真实执行器的原始输入、精确发送帧、实际关节目标和反馈。
+  images/camera_a,b,c/：对应 JPEG。
+  manifest.json：来源、帧数、频率、时间覆盖及边界停止原因。
+
+时间对齐依据是同一主机的 monotonic 接收时间，保留 wall clock 与 ROS 消息头；
+这不是相机硬件同步曝光，也不是执行器端实际执行时间戳。
+数据中的观测值、拟发送目标与真正发送的关节目标有不同来源，训练前需保留这种区分。
+
+下一次同时采集（两个终端）：
+  终端一：
+    cd /home/generic/projects/Teleoperation
+    ./scripts/start_observation.sh
+  等到 RGB sources 列出 camera_a、camera_b、camera_c，再打开终端二：
+    cd /home/generic/projects/Teleoperation
+    ./scripts/start_quest_control.sh --channel can1 --execute --duration 120
+  结束时先在控制终端 Ctrl+C，确认保持，再在采集终端 Ctrl+C。
+  观察器仍只读；manifest 标记外部控制可能存在，动作事实以执行器日志为准。
+  上述两个终端分别打印观察 episode 与 live episode 的完整路径。
+
+把下一次记录提取为同格式实机切片（将路径换成那次终端打印的路径）：
+  source /home/generic/projects/Teleoperation/activate_quest.sh
+  python /home/generic/projects/Teleoperation/checks/build_live_capture.py \
+    --observations /绝对路径/观察episode \
+    --control /绝对路径/live_episode \
+    --output /绝对路径/新的切片目录
+该工具只接受真实 Quest 且已实际发送目标的会话；不足 10 s 公共覆盖会如实报告不通过。
+
+5. 无线重连及之前没有反应的原因
+
+当前核验过序列号的无线端点是 192.0.2.100:5555。原来的 .104 已因 DHCP 改变而失效。
+控制入口会调用 connect_quest_wifi.py，核验序列号并更新地址；不会仅凭 ping 判断设备。
+Quest 重启后 TCP ADB 可能不再监听，需要先用 USB 接回并在头显允许调试，再运行入口。
+同一路由器 Wi-Fi 不能自动开启头显端 ADB 监听，也不能代替 USB 调试授权。
+
+本轮重复“按 A 没反应”还发现头显放桌面时休眠、追踪应用 STOPPED、Guardian 抢占前台，
+以及过严的旧接收超时。已增加前台／唤醒检查、冷启动复用和有界超时处理。
+无线输入间隔仍会波动；显示 WAIT_INPUT 或 FAULT/HOLD 时先看终端原因，停止手柄动作。
+
+6. 文件与出处
+
+本机新增执行、白名单、限制、启动入口和采集切片代码：
+  /home/generic/projects/Teleoperation/scripts/nero_safe_teleop.py
+  /home/generic/projects/Teleoperation/scripts/start_quest_control.sh
+  /home/generic/projects/Teleoperation/scripts/identify_gripper.py
+  /home/generic/projects/Teleoperation/scripts/start_observation.sh
+  /home/generic/projects/Teleoperation/checks/build_live_capture.py
+  /home/generic/projects/Teleoperation/config/live_site.json
+  /home/generic/projects/Teleoperation/reports/active_live_bringup.json
+
+实测报告位于 reports/：
+  both_arms_automatic_motion_verified.json
+  real_quest_motion_verified.json
+  return_to_origin_verified.json
+  live_capture_verified.json
+自动输入测试仅模拟输入，机械臂运动是真实的；真实 Quest 会话在报告中另行标注。
+
+官方 QuestArmTeleop：依赖、追踪 APK、无线连接、NERO IK/URDF 和原例程。
+  https://github.com/agilexrobotics/QuestArmTeleop
+  本机固定提交 145b80360cf2c5f2e63179086d0aab2cb563826c
+  原始 launch 的自动使能、快速模式与本机保护入口不同，不要混用启动。
+
+官方 NERO SDK：enable/move_j/反馈以及 disable/reset/电子急停行为。
+  https://github.com/agilexrobotics/pyAgxArm/blob/d90e234ba8e408cfa964b38aa9120b3131fc9f85/docs/nero/nero_api.md
+官方夹爪 API：move_gripper_m 的米／牛顿单位及反馈。
+  https://github.com/agilexrobotics/pyAgxArm/blob/d90e234ba8e408cfa964b38aa9120b3131fc9f85/docs/effector/agx_gripper/agx_gripper_api.md
+
+Meta 官方：头显离脸时的开发测试保持唤醒 prox_close，以及退出恢复 automation_disable。
+  https://developers.meta.com/vr/documentation/unity/meta-xr-operator/quest/
+Android 官方：ADB USB 授权与 TCP 连接。
+  https://developer.android.com/tools/adb
+
+这里的保护执行器、实测数值及采集适配来自本机实现与日志，不是原仓库提供的整机安全保证。

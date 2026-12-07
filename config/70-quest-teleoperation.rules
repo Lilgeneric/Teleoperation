@@ -1,0 +1,2 @@
+# Meta Quest USB access for local users in plugdev; no CAN or robot changes.
+SUBSYSTEM=="usb", ATTR{idVendor}=="2833", MODE="0660", GROUP="plugdev", TAG+="uaccess"

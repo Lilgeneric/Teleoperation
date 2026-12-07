@@ -1,0 +1,260 @@
+最新跟随预设已更新为：can1、300mm、按 A 跟随；当前操作请先看 QUEST_300MM_A_FOLLOW.txt。下方保留先前配置说明。
+
+最新结束状态：用户要求结束，can0/can1双臂七关节及两只夹爪均已失能并核验。10厘米、1:1参考映射及扳机夹爪配置已保存，146项离线/虚拟CAN测试通过；本轮Quest A按键未到达控制程序，实机跟随未验收通过。停止标志.state/stop_live保留，禁止自动重启。
+
+最新覆盖说明：已确认接触解除并恢复can1使能；8秒被动核验状态0/无驱动报警。仅恢复5毫米入口，必须显式--workspace-mm 5；100毫米范围继续关闭。Quest需唤醒并保持追踪应用前台。请优先阅读 RECOVERY_5MM.txt。以下较早的“仍失能/仍暂停”状态为历史记录。
+
+最新状态更新：用户明确确认环境安全并授权失能后，已于2026-11-09执行can1单次七关节失能。已确认七关节均为false、所有驱动状态字0x00；整臂状态6表示抱闸未打开。仅发送0x471/0801000000000000一次，没有清错、复位、运动或重新使能。仍待确认桌面接触解除及非手持支撑，can1运动入口继续暂停。
+报告：reports/operator_disable_can1_20261109_072742.json
+
+当前覆盖说明（2026-11-09）：can1（面向机器人左侧）第7关节碰撞保护0x70，用户已确认腕部/夹爪压着桌面。该通道运动入口已暂停。下面的历史启动/清错/使能示例不能用于当前接触状态；请先阅读 COLLISION_FAULT_RECOVERY.txt。不得通过关闭碰撞保护或删除暂停配置来重试。
+
+命令行参数更新：速度、加速度、倍率等现已支持命令行设置，无须编辑文件。
+最新用法见 CLI_PARAMETERS_AND_HEADSET.txt（输出目录文件名为 Quest_命令行参数与跟随逻辑.txt）。
+运行 ./scripts/start_quest_control.sh --help 查看全部参数，--print-config 完全离线打印。
+
+OPEN NERO + Quest：手动调参、常用命令、断线恢复与换设备
+更新：2026-11-09；项目根目录 /home/generic/projects/Teleoperation
+
+当前测试已结束，控制程序已退出，双臂仍使能保持当前位置。
+本轮 can1 已由真实 Quest 控制，用户确认可以看见移动；没有自动回零、失能或复位。
+100 mm 是软件允许的最大半径，本轮实际移动约 10 mm，没有实机走满所有方向100 mm。
+
+一、日常 Quest 遥操命令
+
+  cd /home/generic/projects/Teleoperation
+
+  # 预览：不发送机器人运动或夹爪控制帧
+  ./scripts/start_quest_control.sh --channel can1 --workspace-mm 100 --preview
+
+  # 面向机器人左侧臂：右手A按住跟随，松开保持，B保持
+  ./scripts/start_quest_control.sh --channel can1 --workspace-mm 100 --execute --duration 120
+
+  # 面向机器人右侧臂：左手X按住跟随，松开保持，Y保持
+  ./scripts/start_quest_control.sh --channel can0 --workspace-mm 100 --execute --duration 120
+
+一次只执行一条臂。必须先松开启动键、等输入READY，再按住跟随。
+退出：控制终端 Ctrl+C。程序退出后不会继续响应手柄，电机仍保持位置。
+当前仅控制平移，姿态固定；Quest 扳机尚未接入夹爪。
+
+二、手动修改活动范围和速度
+
+活动范围参数单位是毫米，现可直接设置任意5..100整数，例如50 mm：
+  ./scripts/start_quest_control.sh --channel can1 --workspace-mm 50 --execute
+它是相对原始记录起点的球形半径，不是各坐标分别±50 mm的立方体。
+重新松键、接续运行不会重置这个原始起点。
+若当前位置已在较小范围之外，缩小范围的启动会被拒绝；先回到该范围内。
+5 mm 档还保留1°关节偏移限制；大于5 mm采用30°关节偏移上限，并仍检查URDF关节极限。
+各方向是否可达取决于当前姿态，软件范围不等于全方向可达空间。
+
+改变启动默认范围：
+  /home/generic/projects/Teleoperation/scripts/start_quest_control.sh
+  文件开头 workspace_mm=100
+例如改为 workspace_mm=50。命令行显式 --workspace-mm 会覆盖默认值。
+
+速度和其余常量已集中在：
+  /home/generic/projects/Teleoperation/scripts/nero_safe_teleop.py
+  文件开头第27至34行附近：
+
+  MAX_TCP_WORKSPACE_MM = 100                  # Python允许的最大范围，mm
+  EXTENDED_JOINT_OFFSET_RAD = math.radians(30) # >5mm档单关节最大偏移，rad
+  JOINT_SPEED_LIMIT_RAD_S = .01745            # 约1°/s，单位rad/s
+  JOINT_ACCEL_LIMIT_RAD_S2 = .0873            # 约5°/s²，单位rad/s²
+  TCP_SPEED_LIMIT_M_S = .003                  # 3mm/s，单位m/s
+  CONTROLLER_SPEED_PERCENT = 3                # 控制器速度百分比
+  HAND_TRANSLATION_GAIN = .15                 # 手柄10cm -> 理想末端1.5cm
+  INPUT_RECEIVE_TIMEOUT = .30                 # 失联保持阈值，s
+
+例如降低速度至TCP2 mm/s、关节0.5°/s，修改：
+  TCP_SPEED_LIMIT_M_S = .002
+  JOINT_SPEED_LIMIT_RAD_S = math.radians(.5)
+手柄倍率不是速度上限；提高倍率不能绕过TCP和关节限速。
+控制器百分比与软件速度上限分别生效。只提高百分比，通常仍受软件低速限制。
+
+修改前先Ctrl+C停止控制；保存后重新启动，运行中的Python不会自动读取新值。
+先 --preview 核对终端打印的实际范围、速度与倍率，再决定是否 --execute。
+当前验证配置为100 mm/30°/3 mm/s/1°/s/约5°/s²/3%，新速度需重新验证。
+本轮56项离线/虚拟CAN回归通过；测试中的速度断言针对当前配置，修改参数后需同步检查。
+本次现场确认只覆盖100 mm上限。大于100 mm还会被Shell与Python两层范围检查拒绝；
+仅改MAX_TCP_WORKSPACE_MM不能完成更大范围的环境与可达性验证。
+
+三、直接使用 NERO Python SDK
+
+下面是手动接口参考，未由助手执行。直接SDK不经过Quest程序的100 mm范围、
+关节速度、TCP速度、失联保持或碰撞拦截，先退出所有Quest执行程序再使用。
+不要让两个控制程序同时向同一设备发目标。
+
+终端打开交互式Python：
+  cd /home/generic/projects/Teleoperation
+  source activate_quest.sh
+  python
+
+在Python中初始化（此处can1是面向机器人左侧；can0是右侧）：
+  import time, math
+  from pyAgxArm import AgxArmFactory, ArmModel, NeroFW, create_agx_arm_config
+  cfg = create_agx_arm_config(robot=ArmModel.NERO,
+      firmeware_version=NeroFW.V121, interface="socketcan", channel="can1")
+  arm = AgxArmFactory.create_arm(cfg)
+  gripper = arm.init_effector(arm.OPTIONS.EFFECTOR.AGX_GRIPPER)
+  arm.connect()
+  time.sleep(0.5)
+
+注意 firmeware_version 是当前SDK真实的参数拼写；本机固件1.22采用V121档位。
+初始化和connect本身不会使能。以下各命令按需逐条执行，不要整段同时运行。
+
+只读查询：
+  arm.get_joint_angles()                   # .msg是7个关节角，rad
+  arm.get_flange_pose()                    # 法兰XYZ+RPY，m/rad
+  arm.get_arm_status()                     # 错误码、控制模式与到位标志
+  arm.get_joints_enable_status_list()       # 7个使能布尔值
+  gripper.get_gripper_status()              # 夹爪开口/力/驱动状态
+
+使能全部7个关节（夹爪另由自己的命令管理）：
+  ok = arm.enable(timeout=1.5)
+  print(ok, arm.get_joints_enable_status_list())
+若返回False，不要认为所有关节均失能，应查看7个真实反馈；不要无界重复使能。
+
+设置低速普通关节位置模式，在使能后调用：
+  arm.set_speed_percent(3)
+  arm.set_motion_mode("j")
+
+关节运动示例：基于当前姿态仅增加joint7约0.5°；执行会真实运动：
+  feedback = arm.get_joint_angles()
+  if feedback is None:
+      raise RuntimeError("没有关节反馈")
+
+  q = list(feedback.msg)
+  q[6] += math.radians(0.5)
+  arm.move_j(q)
+move_j接收7个绝对角度，单位rad；新目标覆盖旧目标。
+全零数组代表真实的全关节零位目标，不是停止命令。
+
+笛卡尔运动API（仅列格式，须自行确定可达目标）：
+  arm.move_p([x, y, z, roll, pitch, yaw])    # 法兰点到点
+  arm.move_l([x, y, z, roll, pitch, yaw])    # 法兰直线轨迹
+XYZ为米，RPY为弧度，使用机器人基坐标；不是自动采用本项目Pinocchio工具TCP。
+move_l每次会重新规划，不适合当作50 Hz连续Quest跟随接口。
+
+夹爪命令，开口单位米、力参数单位N：
+  gripper.move_gripper_m(0.02, force=1.0)    # 目标开口20mm
+  gripper.disable_gripper()                # 只失能夹爪，不失能7关节
+
+结束通信：
+  arm.disconnect()                         # 不会自动失能
+
+停止、失能与电子急停必须区分：
+  Quest正常停止：松开A/X或Ctrl+C，保留位置控制。
+  arm.disable()：失能7关节；抬起的臂可能立即下落，仅在稳固机械支撑/停放后使用。
+  arm.electronic_emergency_stop()：阻尼下降，不是原位保持。
+  arm.reset()：急停状态后的重置，可能断使能导致下落，不作为日常停止。
+当前位置虽然稳定，固件到位成功标志此前未置位；读取实际反馈，不以等待固定秒数判断到位。
+
+四、Quest 常用 ADB 命令
+
+每个新终端先执行：
+  cd /home/generic/projects/Teleoperation
+  ADB="$PWD/scripts/adb.sh"
+  Q="192.0.2.100:5555"
+Q是本轮的无线地址，以后IP变了须更新；脚本config/quest_wifi.json保存最近核验结果。
+使用项目adb.sh，以复用现有调试密钥和ADB版本。
+
+  "$ADB" devices -l
+    列出设备；device表示ADB已授权，unauthorized须在头显允许USB调试。
+
+  "$ADB" -s "$Q" shell getprop ro.serialno
+    核对序列号；当前头显为QUEST_USB_SERIAL。
+
+  "$ADB" -s "$Q" shell ip -4 addr show wlan0
+    读取头显当前Wi-Fi地址。
+
+  "$ADB" connect "$Q"
+  "$ADB" disconnect "$Q"
+    连接/断开无线ADB；这些命令不启动或停止机械臂。
+
+  "$ADB" -s "$Q" shell am start -W -n com.rail.oculus.teleop/.MainActivity
+    启动追踪应用；Guardian仍须在头显确认。
+
+  "$ADB" -s "$Q" shell am force-stop com.rail.oculus.teleop
+    关闭追踪应用；只在机器人控制已停止后用于排障。
+
+  "$ADB" -s "$Q" shell dumpsys power | rg mWakefulness
+    检查Awake/Asleep。
+
+  "$ADB" -s "$Q" logcat -T 1 -v threadtime -s wE9ryARX
+    查看追踪应用原始日志；Ctrl+C停止查看。
+
+桌面开发测试保持唤醒（Meta官方命令，不代替活动边界确认）：
+  "$ADB" -s "$Q" shell am broadcast -a com.oculus.vrpowermanager.prox_close
+恢复接近传感器的正常行为：
+  "$ADB" -s "$Q" shell am broadcast -a com.oculus.vrpowermanager.automation_disable
+Quest控制入口已自动成对使用这两条命令，通常无须手动调用。
+
+五、再次连不上时的顺序
+
+先在控制终端Ctrl+C，保持机器人位置，再处理连接。
+
+1. 优先使用项目自动连接器：
+     cd /home/generic/projects/Teleoperation
+     python3 scripts/connect_quest_wifi.py
+   地址变了、头显重启了或5555不监听时，先用USB数据线接回并在头显允许调试，再执行。
+   它会读取当前wlan0地址、开启TCP5555、核对序列号并更新config，不移动机器人。
+
+2. 已知道新IP，且头显的TCP ADB仍开启时：
+     python3 scripts/connect_quest_wifi.py --ip 头显的新IPv4地址
+   当前旧地址192.0.2.104已失效；不要一直对旧IP重试。
+
+3. 手动USB引导无线（USB_SERIAL换成devices列表里的USB序列号）：
+     ./scripts/adb.sh devices -l
+     ./scripts/adb.sh -s USB_SERIAL shell ip -4 addr show wlan0
+     ./scripts/adb.sh -s USB_SERIAL tcpip 5555
+     ./scripts/adb.sh connect 新IP:5555
+     ./scripts/adb.sh -s 新IP:5555 shell getprop ro.serialno
+   USB授权必须由人在头显确认；同一Wi-Fi不会自动开启ADB监听。
+
+4. devices显示offline或ADB服务异常：停止控制后执行：
+     ./scripts/adb.sh kill-server
+     ./scripts/adb.sh start-server
+     python3 scripts/connect_quest_wifi.py
+   kill-server会影响本机所有ADB客户端；不要在跟随运动时执行。
+
+5. USB显示no permissions时才需要：
+     sudo bash /home/generic/projects/Teleoperation/scripts/setup_quest_usb.sh
+   然后重新插入USB，戴上头显接受授权。管理员密码只在本机终端输入。
+
+6. USB已授权、5555已开启仍不通：核对实际IP、访客Wi-Fi/AP客户端隔离及路由器互通设置。
+   ADB可连接但没有位姿：检查Awake、Guardian、追踪应用前台和手柄是否唤醒。
+   先用 --preview 验证原始输入恢复，再 --execute。
+
+六、更换 Quest 头显后的操作
+
+1. 停止控制并拔下旧头显；让新头显开启开发者模式，连接同一局域网。
+2. 新头显通过USB接回电脑，允许USB调试，运行 ./scripts/adb.sh devices -l。
+3. 在文件 /home/generic/projects/Teleoperation/scripts/connect_quest_wifi.py 中，
+   将文件开头的 SERIAL = 'QUEST_USB_SERIAL' 改成新头显的USB序列号。
+   连接器核验的是这项代码常量；只改config/quest_wifi.json不会改变身份绑定。
+4. 给新头显安装追踪APK（USB_SERIAL替换成新序列号）：
+     ./scripts/adb.sh -s USB_SERIAL install -r QuestArmTeleop/src/oculus_reader/APK/teleop-debug.apk
+5. 保持USB连接，运行：
+     python3 scripts/connect_quest_wifi.py
+   成功后配置会自动保存新IP和新序列号。无需删除调试密钥。
+6. 戴上新头显完成边界/权限，确认两手柄按键和位姿；先运行预览，
+   核对A/X、方向、倍率，再启动真实控制。新型号的APK和追踪表现需重新验证。
+7. 头显重启后通常需重新USB引导TCP5555；日常Wi-Fi重连通常不需要USB。
+
+若更换的是机械臂/CAN适配器，须重新核对固件与物理侧映射，不能直接复用旧HOLD记录；
+更换相机须更新config/cameras.json里的序列号与设备路径。
+
+出处（接口以本机固定提交及安装代码核对）：
+  NERO SDK：
+  https://github.com/agilexrobotics/pyAgxArm/blob/d90e234ba8e408cfa964b38aa9120b3131fc9f85/docs/nero/nero_api.md
+  1.12以上版本enable/disable的timeout实际签名：
+  https://github.com/agilexrobotics/pyAgxArm/blob/d90e234ba8e408cfa964b38aa9120b3131fc9f85/pyAgxArm/protocols/can_protocol/drivers/nero/versions/v112/driver.py
+  夹爪SDK：
+  https://github.com/agilexrobotics/pyAgxArm/blob/d90e234ba8e408cfa964b38aa9120b3131fc9f85/docs/effector/agx_gripper/agx_gripper_api.md
+  Quest原项目、APK与手柄日志：
+  https://github.com/agilexrobotics/QuestArmTeleop
+  Android ADB：
+  https://developer.android.com/tools/adb
+  Meta离脸保持唤醒及恢复：
+  https://developers.meta.com/vr/documentation/unity/meta-xr-operator/quest/
+  100mm范围、低速白名单、5..100mm参数和单臂互斥是本机适配，不是原仓库默认配置。

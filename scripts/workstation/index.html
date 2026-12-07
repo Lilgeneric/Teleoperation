@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#182423"><title>OPEN NERO · 数据采集工作台</title>
+  <link rel="stylesheet" href="/app.css"><script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="bar"><div class="brand"><i aria-hidden="true"></i>OPEN NERO</div>
+    <nav aria-label="工作台导航"><a href="#live">实时采集</a><a href="#library">记录库</a></nav>
+    <span id="connection" class="link-state" role="status">连接主机中</span></header>
+  <main>
+    <div class="page-title" id="live"><div><p class="kicker">QUEST 2 <span>/</span> OPEN NERO</p><h1>数据采集工作台</h1></div>
+      <div class="clock"><span>本机时间</span><time id="clock">--:--:--</time></div></div>
+    <div class="workspace">
+      <div class="monitor">
+        <section aria-labelledby="camera-title">
+          <div class="section-head"><h2 id="camera-title">实时相机</h2><span class="meta" id="cam-summary">正在读取三路 RGB</span></div>
+          <div id="cameras" class="cameras"></div>
+        </section>
+        <section aria-labelledby="arm-title">
+          <div class="section-head"><h2 id="arm-title">双臂遥测</h2><span class="meta">TCP · 各臂基座坐标 / mm</span></div>
+          <div id="arms" class="arms"></div>
+        </section>
+      </div>
+      <aside class="control" aria-labelledby="control-title">
+        <div class="control-header"><h2 id="control-title">采集控制</h2><span class="tag" id="phase">待机</span></div>
+        <div class="timer"><span id="episode-label">当前条目</span><strong id="elapsed">00:00</strong><small id="episode-id">尚未开始录制</small><small id="frame-count"></small></div>
+        <fieldset id="options"><legend>运行模式</legend>
+          <div class="modes"><label><input name="mode" type="radio" value="preview" checked><span>零输出预演</span></label>
+          <label><input name="mode" type="radio" value="live"><span>实机采集</span></label></div>
+          <label class="check"><input type="checkbox" id="rotation" checked>平移＋旋转跟随</label>
+          <label class="check"><input type="checkbox" id="posture" disabled>限制关节偏移至起点 ±60°</label>
+          <label class="check" id="clear-row" hidden><input type="checkbox" id="clear">已核实净空、双爪空载</label>
+        </fieldset>
+        <div class="actions"><button type="button" class="primary" id="start" disabled>开始预演采集</button>
+          <button type="button" id="next" disabled>保存本条并开始下一条</button>
+          <button type="button" id="redo" disabled>重录本条</button><button type="button" id="stop" disabled>结束会话</button></div>
+        <p id="message" role="status" aria-live="polite"></p>
+        <div class="tracking"><b>Quest 追踪</b><span id="quest">等待输入服务</span></div>
+        <p class="binding">左 X 控制 can1，右 A 控制 can0。按住接手，松键保持，食指扳机收爪。</p>
+        <p class="binding" id="record-bindings" hidden>双手留在视野内，松开 X、A、Y、B。长捏左握把 0.7 秒进入下一条，长捏右握把 0.7 秒重录。换条后松开握把。</p>
+      </aside>
+    </div>
+    <section id="library" aria-labelledby="library-title">
+      <div class="section-head"><h2 id="library-title">采集记录</h2><span class="meta" id="library-count"></span></div>
+      <div class="history-wrap"><table><thead><tr><th>会话 / 条目</th><th>模式</th><th>时长</th><th>三路图像</th><th>时间覆盖</th><th>回看</th></tr></thead><tbody id="history"></tbody></table></div>
+    </section>
+  </main>
+</body></html>

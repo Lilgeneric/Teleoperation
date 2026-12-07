@@ -1,0 +1,75 @@
+OPEN NERO / Quest：30厘米范围、A键跟随与夹爪控制
+
+本机项目：/home/generic/projects/Teleoperation
+can1 = 面向机器人左侧臂，使用右手柄 A/B。
+can0 = 面向机器人右侧臂，使用左手柄 X/Y；当前30厘米现场确认只记录在can1。
+
+启动实机控制：
+cd /home/generic/projects/Teleoperation
+./scripts/start_quest_follow.sh \
+  --channel can1 --workspace-mm 300 --clutch button \
+  --headset-mode desktop --duration 600 --execute
+
+操作：
+1. 保持Quest位置追踪正常，追踪应用在前台。出现“正在寻找房间中的位置”时，先恢复追踪；不要选择“继续，不追踪”。
+2. 等控制台出现“Quest input READY”，先松开一次A。
+3. 按住右手A，移动右手柄，控制can1末端平移；松开A保持当前位置。
+4. 按住A时，食指扳机捏紧使夹爪收拢，松开扳机使夹爪张开；松开A则夹爪也保持。
+5. B进入保持，松开后先释放A，再重新按A接手。Ctrl+C结束程序；结束后机械臂保持使能，不自动失能。
+6. --duration 600表示该次窗口600秒；到时程序正常结束。这与工作范围边界不同。
+
+范围边界：
+- --workspace-mm 300是相对记录的会话原点、半径300毫米的球形范围，不是每个轴各300毫米。
+- 为减速和跟踪误差保留余量，理想位置目标限制在半径270毫米内；硬检查为300毫米。
+- 还会受实际可达性、URDF关节限位、会话每关节30度偏移和已配置碰撞模型约束；不保证所有方向都能走满30厘米。
+- 超范围目标被限幅；暂时不可达的目标保留最后有效位置，并继续接收手柄和扳机。
+- 保持A按下时，将手柄移回可达区域，即可继续跟随。也可以松开A、在方便的位置重新按A接手；整个会话的范围原点不会因此改变。
+- 真正的驱动故障、硬件反馈严重丢失、跟踪期间Quest输入失效仍会停止本轮控制；它们不是普通边界事件。
+
+同时指定速度等参数：
+./scripts/start_quest_follow.sh \
+  --channel can1 --workspace-mm 300 --clutch button \
+  --translation-gain 1 \
+  --tcp-speed-mm-s 50 --tcp-accel-mm-s2 100 \
+  --joint-speed-deg-s 10 --joint-accel-deg-s2 30 \
+  --controller-speed-percent 10 \
+  --gripper-speed-mm-s 5 --gripper-accel-mm-s2 20 \
+  --headset-mode desktop --duration 600 --execute
+
+这些值也是当前follow脚本预设。脚本后面的同名选项覆盖预设。
+--translation-gain 1：理想末端平移与手柄位移1:1，固定旋转映射下理想目标的线速度/加速度大小也相同；末端姿态保持本次接手时的姿态。
+实际机械臂受通信、IK、伺服以及速度/加速度限制影响，不能保证物理速度和加速度严格等于手柄。快速甩动手柄也不会取消限速。
+TCP、关节、控制器百分比限制同时生效，较慢的一项会影响实际跟随。
+--tcp-speed-mm-s 当前可选0.1..100，--tcp-accel-mm-s2 可选0.1..1000；关节速度0.01..30度/秒，关节加速度0.1..150度/秒²。
+夹爪量程已核验100毫米，当前夹持力1N；扳机映射为松开100毫米、捏紧0毫米，并按夹爪速度/加速度渐变。
+
+仅查看配置，不动硬件：
+./scripts/start_quest_follow.sh --workspace-mm 300 --clutch button --execute --print-config
+--print-config会立即打印并退出，不启动控制，即使同时出现--execute。
+
+头显：
+--headset-mode desktop临时防止头显因未佩戴而休眠，退出时恢复；仍必须保有真实位置追踪和手柄追踪。
+佩戴头显更方便及时处理系统提示。若不佩戴，应固定在能稳定识别房间且摄像头无遮挡的位置；单纯保持屏幕亮不能恢复位置追踪。
+--headset-mode worn保留正常佩戴传感器行为，摘下后可能休眠、停止数据。
+
+常见恢复：
+出现INPUT_DIAG HEADSET_ASLEEP / APP_NOT_RESUMED / NO_POSE_PACKETS / POSE_STALE时，先检查头显追踪、应用前台和Wi-Fi；删除运动限制不能补出缺失位姿。
+Wi-Fi地址变化时：python3 scripts/connect_quest_wifi.py
+若Quest重启导致无线ADB监听消失，重新USB连接并在头显授权，再运行该连接脚本。
+CAN接口DOWN时：sudo bash scripts/configure_can.sh can0 can1
+CAN仍无反馈时先用只读工具排查，勿把控制器故障当作普通工作范围事件。
+
+实现与出处：
+- 原始项目：https://github.com/agilexrobotics/QuestArmTeleop
+- 本机读头显实现：QuestArmTeleop/src/oculus_reader/scripts/oculus_reader.py（已做本地恢复/诊断修改）
+- 本机跟随入口：scripts/start_quest_follow.sh
+- 本机控制、限幅和边界恢复：scripts/nero_safe_teleop.py
+- 本机夹爪规划：scripts/nero_gripper.py
+本地新增的30厘米、边界恢复、夹爪跟随行为，应以本机代码及验证记录为准，不能视作上游仓库原有功能。
+
+本次实机验证：
+用户确认“功能正常”；已下发4991组机械臂目标和4991个夹爪目标。
+反馈正运动学推算：相对本轮开始最大位移137.174毫米；相对持续会话范围原点最大半径192.719毫米。
+夹爪反馈73.015～99.833毫米，扳机0～1；44次不可达目标拒绝后，在同一进程恢复跟随。
+30厘米是本次配置上限，尚未实际走满300毫米。
+本轮最后因Quest位姿中断保持并退出；最终只读检查七关节使能，控制器错误码0，未发送失能或清错。

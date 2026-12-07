@@ -1,0 +1,130 @@
+当前状态更新（2026-11-09）
+本机已按用户后续授权完成真实使能、自动小幅运动和真实 Quest 控制验证。
+双臂现在均使能保持，当前无运动程序；不要按旧的“全为失能”基线理解当前状态。
+最新实机操作、物理左右对应、停止行为、限幅与采集步骤见 QUEST_MOTION_GUIDE.txt。
+真实控制入口：scripts/start_quest_control.sh（默认预览；--execute 才实际执行）。
+最新状态：reports/active_live_bringup.json；本轮实机采集：reports/live_capture_verified.json。
+以下为此前只读阶段的历史基线记录，其中“未使能”等表述只描述当时阶段。
+
+OPEN NERO / Quest 2 / 三路 RGB：非运动采集操作说明
+项目位置：/home/generic/projects/Teleoperation
+
+1. 已完成的范围
+  已 clone pyAgxArm、QuestArmTeleop、agx_arm_ros 和 flattened NERO URDF 依赖。
+  已安装隔离的 ROS2 Humble、Python 3.11、Pinocchio 3.2.0、CasADi 3.6.7 和 ADB 环境并完成编译。
+  Quest 2 已授权 USB 调试，并安装、启动官方仓库中的追踪 APK。
+  两路 CAN 已配置为 1 Mbps，使用官方 SDK 按固件 1.22 解析反馈。
+  三台 Orbbec Dabai DC1 按序列号固定绑定，仅采集 RGB，不采集深度。
+  本阶段没有使能机械臂、移动机械臂/夹爪、切换控制模式、复位或修改零点。
+  实机反馈桥的每次 CAN 发送均经过白名单；只允许 0x4AF / 01 固件查询。
+  遥操拟发送动作位于 /teleop/dryrun 下，没有连接机械臂命令驱动。
+
+2. 此前有线实机验收（保留基线记录）
+  结果：通过。详见 reports/full_dryrun_smoke.json，最新总状态见 STATUS.json。
+  数据：data/20261108_095640_8af4c0/
+  来源：全部为实时硬件输入，没有回放数据。
+  三路 RGB：180 / 181 / 181 张，320x240，MJPG，约 10 Hz。
+  左右手柄位姿和按键：各 1257 条，整段平均约 45 Hz。
+  两臂关节、TCP、状态：每种每臂 1463 条，50 Hz。
+  所有要求的数据流公共实时区间：17.921 秒；使用主机接收时间，不是硬件同步曝光。
+  两臂七关节使能反馈在所有记录中均为 false；err_code=0，motion_status=0。
+  arm_status 原值为 6，保留该状态；本次没有尝试解除制动或执行运动。
+  发送审计仅包含固件查询，无被阻止的控制帧；子节点无异常，全部正常退出。
+  JPEG 首尾帧均可解码，尺寸正确。完整联合采集只验证了这次有界时段。
+  七关节 IK 的 ROS 输入/输出另经真实 Quest 录制样本回放验证；该测试未打开 CAN。
+  本次实时采集没有按 A/X 生成臂关节目标，因此没有将它冒充已执行的示教轨迹。
+
+3. 下一次开始采集
+  硬件保持当前连线，戴上 Quest，确认追踪应用在前台、两只手柄均已唤醒。
+  在终端执行：
+    cd /home/generic/projects/Teleoperation
+    ./scripts/start_wifi_dryrun.sh
+  当前无线入口会自动连接已保存的 Quest 地址，再核验无线授权、两路 CAN UP 和真实反馈。
+  如需有线 USB，使用 ./scripts/start_dryrun.sh，且不要设置 QUEST_IP。
+  RGB 启动需要数秒；看到 RGB sources: camera_a, camera_b, camera_c 后三路图像开始写入。
+  Ctrl+C 停止；数据写入 data/时间戳_随机后缀/，退出时会保存最终计数。
+  左手 X 开始映射、Y 停止；右手 A 开始映射、B 停止。
+  需先松开再按下启动键。按键只生成拟发送目标，不驱动机械臂。
+  手柄休眠/失联会停止映射，不持续重复发布旧 VR 输入。
+  原始仓库 teleop_single_nero.launch.py / teleop_double_nero.launch.py 默认 auto_enable=true，
+  本阶段只使用 start_dryrun.sh 对应的 teleop_nero_dryrun.launch.py。
+
+4. 数据文件及含义
+  events.jsonl：VR 位姿/按键、观测关节/TCP/状态、链路健康和拟发送目标。
+  每条包含主机 wall clock、monotonic ns，保留 ROS 消息头。
+  images/camera_a,b,c/*.jpg：原生 MJPEG 帧保存为 JPEG，events.jsonl 索引对应图像路径。
+  manifest.json：话题/图像计数、仓库版本、相机参数、mode=dry_run、actions_applied_to_robot=false。
+  记录的是观察值与拟发送动作；没有已执行机器人动作标签，没有深度图。
+  未做硬件触发同步；如用于训练，可按主机时间对齐，但不要把接收时间当作同一曝光时刻。
+  data 下还保留排障/不完整样本；以最终通过的报告所指向的 episode 为准。
+
+5. 相机与逻辑对应
+  camera_a = CC1676200N2
+  camera_b = CC1A7620027
+  camera_c = CC1676200CA
+  设备路径及参数保存在 config/cameras.json，使用 /dev/v4l/by-id 的 video-index0。
+  arm_a = can0 + 左手输入；arm_b = can1 + 右手输入。这只是逻辑标签。
+  实际左右臂对应、相机物理角色、TCP/VR 坐标外参尚未现场核对/标定。
+  在后续接通真实运动前，需要完成这些核对及小范围验证；当前执行端保持断开。
+
+6. 连接检查与恢复
+  只读取固件及机械臂状态：
+    cd /home/generic/projects/Teleoperation
+    ./scripts/check_connection.sh --channels can0 can1
+  自动重跑有界联合验收：
+    source /home/generic/projects/Teleoperation/activate_quest.sh
+    python /home/generic/projects/Teleoperation/checks/full_dryrun_smoke.py
+  最长等待 120 秒；要求所有输入流公共区间至少 10 秒、两臂使能全部 false、CAN 仅查询。
+  结果为 reports/full_dryrun_smoke.json；失败会如实记录，不会用回放补齐缺失输入。
+
+  USB 插拔后 CAN 变 DOWN：
+    sudo bash /home/generic/projects/Teleoperation/scripts/configure_can.sh can0 can1
+  接口已 UP 但需要明确重启传输层：
+    sudo bash /home/generic/projects/Teleoperation/scripts/configure_can.sh --restart can1
+  这些命令不发送 CAN 应用帧；管理员密码只在本机终端输入。
+  若出现 Broken pipe / -EPIPE、USB 枚举失败：先检查日志，不反复尝试运动命令。
+  本轮该故障最终通过将 NERO 到电脑的 Type-C 数据线拔下约 10 秒后重插、再配置 CAN 恢复。
+  目前两路均已恢复，不需要再次拔插。若故障复现，需进一步排查数据线、Hub 和转换器。
+  Quest 授权检查：
+    /home/generic/projects/Teleoperation/scripts/adb.sh devices -l
+  unauthorized 时在头显内允许 USB 调试并勾选始终允许。追踪输入还要求头显和手柄处于唤醒状态。
+
+7. 环境复现及代码位置
+  activate.sh：Python 3.10 SDK 查询环境 .venv/。
+  activate_quest.sh：ROS2 / Quest 环境 .envs/quest/，ROS_DOMAIN_ID=61，ROS_LOCALHOST_ONLY=1。
+  config/repository-versions.json：各仓库精确提交。
+  config/quest-conda-explicit.txt：官方公共下载 URL 和精确环境包。
+  config/*requirements.lock.txt：Python 包版本锁。
+  scripts/nero_readonly.py：查询白名单、被动反馈核验。
+  QuestArmTeleop/src/oculus_reader/launch/teleop_nero_dryrun.launch.py：隔离调试图。
+  QuestArmTeleop/src/oculus_reader/scripts/dryrun_feedback.py：只读反馈。
+  同目录 rgb_cameras.py / dryrun_recorder.py：RGB 发布和记录。
+  修复内容：flattened URDF 夹爪锁定为七维 IK、TCP frame 后重建 Pinocchio Data、
+  APK 路径、过期输入停止、启动键边沿处理、ROS 退出清理、三路原生 RGB 采集。
+
+8. 出处
+  用户指定的官方 Quest 遥操仓库、APK、ROS 节点及 NERO 配置：
+    https://github.com/agilexrobotics/QuestArmTeleop
+    固定提交 145b80360cf2c5f2e63179086d0aab2cb563826c
+  官方 NERO Python SDK、固件版本解析及 CAN 实现：
+    https://github.com/agilexrobotics/pyAgxArm
+    固定提交 d90e234ba8e408cfa964b38aa9120b3131fc9f85
+  官方 ROS 驱动与机器人模型依赖：
+    https://github.com/agilexrobotics/agx_arm_ros
+    固定提交 286633e0d2edb038ee3a1047d9feb7f614a1c076
+    flattened URDF 提交 f1d16e77dee9184cd26be2a4d07bffeb9666474c
+  隔离 ROS 环境安装方法：
+    https://robostack.github.io/conda.html
+  USB 错误码说明：
+    https://docs.kernel.org/driver-api/usb/error-codes.html
+  白名单、dry-run 启动、记录器和适配修复是本项目新增，不是原仓库原样提供的功能。
+  上述性能与帧数来自本机实测报告，不是厂商标称值。
+
+
+9. 当前 Quest 无线连接（已完成实机验收）
+  已连接 192.0.2.100:5555；电脑当前出站地址 192.0.2.103（有线接入同一路由器）。
+  一键启动：./scripts/start_wifi_dryrun.sh
+  已在拔掉 Quest USB 后通过三 RGB + VR + 双臂状态联合验收。
+  最新报告 reports/quest_wifi_integration.json；详细操作见 WIRELESS_QUEST.txt。
+  本轮 VR 接收约 26.39 Hz、RGB 约 10 Hz、双臂状态 50 Hz。
+  Quest 重启后通常需先通过 USB 重新启用 TCP 模式，正常重连不需要 USB。

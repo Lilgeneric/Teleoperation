@@ -1,0 +1,38 @@
+[
+  {
+    "name": "camera_a",
+    "serial": "CC1676200N2",
+    "model": "Orbbec Dabai DC1",
+    "physical_role_confirmed": false,
+    "device": "/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._Dabai_DC1_CC1676200N2-video-index0",
+    "width": 320,
+    "height": 240,
+    "fps": 10,
+    "format": "MJPG",
+    "exposure_dynamic_framerate": 0
+  },
+  {
+    "name": "camera_b",
+    "serial": "CC1A7620027",
+    "model": "Orbbec Dabai DC1",
+    "physical_role_confirmed": false,
+    "device": "/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._Dabai_DC1_CC1A7620027-video-index0",
+    "width": 320,
+    "height": 240,
+    "fps": 10,
+    "format": "MJPG",
+    "exposure_dynamic_framerate": 0
+  },
+  {
+    "name": "camera_c",
+    "serial": "CC1676200CA",
+    "model": "Orbbec Dabai DC1",
+    "physical_role_confirmed": false,
+    "device": "/dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._Dabai_DC1_CC1676200CA-video-index0",
+    "width": 320,
+    "height": 240,
+    "fps": 10,
+    "format": "MJPG",
+    "exposure_dynamic_framerate": 0
+  }
+]

@@ -1,0 +1,16 @@
+最新跟随预设已更新为：can1、300mm、按 A 跟随；当前操作请先看 QUEST_300MM_A_FOLLOW.txt。下方保留先前配置说明。
+
+本次启动与连续跟随修复
+
+实际诊断：失败会话从未使能，A键计数为0。失能期间的关节被动变化触发了原先固定5度的软件姿态包络。
+已修复：执行跟随入口时先使能并确认七关节反馈，保持最新实测位置，再以该位置建立会话参考；不再将失能时的漂移当成主动运动越界。跟随入口取消额外5度软件姿态限制。
+新增连续模式：--clutch none，不依赖A按钮。此模式会在Quest位姿就绪后自动跟随；食指扳机仍控制夹爪，B或Ctrl+C结束程序并保持，输入中断或真实故障停止跟随。
+本轮修复只运行离线/虚拟CAN与配置验证，没有实际使能机械臂。168项回归通过（38.61秒）。
+
+执行：
+cd /home/generic/projects/Teleoperation
+./scripts/start_quest_follow.sh --channel can1 --workspace-mm 100 --clutch none --headset-mode worn --duration 600 --execute
+
+先出现ARM ENABLED表示已经确认使能。Quest input READY后会进入FOLLOW can1 AUTO=1，无需按A。
+需要保留按A跟随方式时，去掉--clutch none即可；启动仍会先使能保持。
+参数仍为1:1平移、100毫米活动半径、50毫米/秒线速度上限、100毫米/秒²线加速度上限、100毫米夹爪行程；不是无限速或真实速度完全一致的保证。
