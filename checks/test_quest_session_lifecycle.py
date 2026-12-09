@@ -209,6 +209,82 @@ def test_page_status_and_an_open_socket_require_an_actual_pose():
     assert hub.health()['state'] != 'tracking'
 
 
+def test_emulated_head_and_hand_gestures_are_distinguished_from_lost_transport():
+    hub=quest_world.FrameHub()
+    hub.connected=True
+    frame=dict(space='local-floor',visible=True,head=None,hands={},
+               head_tracking_problem='emulated_position')
+    hub.publish(frame)
+    assert hub.health()['head_tracking_problem']=='emulated_position'
+    hint=quest_world.describe(hub.health())
+    assert '3DoF' in hint and '房间' not in hint
+    assert quest_world.decode(frame)==({}, {})
+
+    hub.publish(dict(frame,visible=False,transport_ack_valid=False))
+    assert hub.health()['head_tracking_problem']=='transport_ack'
+    pose=[1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.]
+    hub.publish(dict(frame,head=pose,hand_tracking=True))
+    assert hub.health()['state']=='tracking'
+    assert hub.health()['head_tracking_problem'] is None
+    assert hub.health()['hands']==[]
+    assert '唤醒 Touch 手柄' in quest_world.describe(hub.health())
+
+
+def test_desktop_wakes_once_per_visible_head_pose_loss():
+    wakes=[]
+    link=SimpleNamespace(repair=lambda _:False,android_ready=lambda:True,awake=lambda:True,
+                         foreground_panel=lambda:None,wake=wakes.append)
+    recovery=quest_world.PageRecovery(link,True)
+    recovery.need_wake=False
+    health=dict(quest_world.FrameHub().health(),connected=True,frame_age_s=.015,
+                state='hidden_or_no_head',head_tracking_problem='emulated_position')
+    assert recovery.step(health,True,0)=='waking'
+    assert recovery.step(health,True,8)=='waiting_frames'
+    assert recovery.step(dict(health,state='tracking',head_tracking_problem=None),False,10)=='waiting_page'
+    assert recovery.step(health,True,12)=='waking'
+    assert wakes==[True,True]
+
+
+def test_host_reopens_retained_page_once_after_continuous_invalid_positions():
+    opened=[]
+    link=SimpleNamespace(repair=lambda _:False,android_ready=lambda:True,awake=lambda:True,
+                         foreground_panel=lambda:None,show=lambda:opened.append('page'))
+    recovery=quest_world.PageRecovery(link,False)
+    recovery.need_wake=False
+    lost=dict(quest_world.FrameHub().health(),connected=True,frame_age_s=.01,
+              state='hidden_or_no_head',head_tracking_problem='emulated_position')
+    assert recovery.step(lost,False,0)=='waiting_frames'
+    assert recovery.step(lost,False,13)=='waiting_frames'
+    assert recovery.step(lost,False,15)=='reopening_tracking'
+    assert recovery.step(lost,True,35)=='waiting_frames'
+    assert opened==['page']
+
+    live=dict(lost,state='tracking',head_tracking_problem=None)
+    assert recovery.step(live,False,36)=='waiting_page'
+    assert recovery.step(lost,False,37)=='waiting_frames'
+    hidden=dict(lost,head_tracking_problem='hidden')
+    assert recovery.step(hidden,False,60)=='waiting_frames'
+    assert recovery.step(lost,False,62)=='waiting_frames'
+    assert recovery.step(lost,False,77)=='reopening_tracking'
+    assert opened==['page','page']
+
+
+def test_world_reader_can_stop_while_http_socket_is_being_opened(monkeypatch):
+    reader = quest_world.WorldReader('80/offline_test')
+    reader.running = True
+    closed = []
+
+    def request(*_):
+        reader.stop()
+
+    connection = SimpleNamespace(sock=None,request=request,close=lambda:closed.append(True))
+    monkeypatch.setattr(quest_world.http.client,'HTTPConnection',lambda *a,**k:connection)
+    reader._read()
+    assert not reader.running
+    assert reader.error is None
+    assert closed
+
+
 def test_click_prompt_requires_a_recent_visible_page(monkeypatch):
     monkeypatch.setattr(quest_world.time,'monotonic',lambda:24000.)
     hub=quest_world.FrameHub()
@@ -222,6 +298,9 @@ def test_click_prompt_requires_a_recent_visible_page(monkeypatch):
     assert '确认场地' in quest_world.describe(hub.health())
     hub.presentation='waiting_page'
     assert '扣一下' in quest_world.describe(hub.health())
+    hub.page_state='retry_tracking'
+    hub.page_detail='持续处于 3DoF，请选择「进入手柄追踪」'
+    assert quest_world.describe(hub.health())==hub.page_detail
     hub.page_state='error'
     hub.page_detail='NotAllowedError'
     assert 'NotAllowedError' in quest_world.describe(hub.health())
@@ -932,8 +1011,8 @@ def test_browser_reconnect_preserves_xr_and_real_end_requires_a_new_gesture():
     js=html.split('<script>')[1].split('</script>')[0]
     harness=r"""
 const vm=require('vm'),assert=require('assert').strict;
-const sockets=[], callbacks={}, dom={}, online=[], timers=new Map();
-let entered=0,ended=0,gen=0,raf,spaceReset;
+    const sockets=[], dom={}, online=[], timers=new Map(), reports=[];
+    let callbacks={},entered=0,ended=0,gen=0,raf,spaceReset,now=0;
 const ui={addEventListener:(_,cb)=>dom.click=cb,focus(){}};
 const doc={getElementById:id=>id==='start'?ui:{},addEventListener(){},visibilityState:'visible',
     createElement:()=>({getContext:()=>({makeXRCompatible:async()=>{},bindFramebuffer(){},clearColor(){},clear(){}})})};
@@ -943,13 +1022,15 @@ const session={requestReferenceSpace:async()=>({addEventListener:(name,cb)=>{if(
 class WS{constructor(){this.readyState=1;this.bufferedAmount=0;sockets.push(this);}
     close(){this.readyState=3;if(this.onclose)this.onclose();}send(frame){online.push(JSON.parse(frame));}}
 WS.OPEN=1;
-const ctx={navigator:{xr:{requestSession:async()=>{entered++;return session;}}},document:doc,window:{addEventListener(){}},
+const ctx={navigator:{xr:{requestSession:async()=>{entered++;callbacks={};return session;}}},document:doc,window:{addEventListener(){}},
     crypto:{getRandomValues:a=>a.fill(entered)},XRWebGLLayer:class{},WebSocket:WS,location:{href:'http://127.0.0.1:38762/test/'},URL,
-    fetch:()=>Promise.resolve(),setInterval(){},setTimeout:cb=>{timers.set(++gen,cb);return gen;},clearTimeout:id=>timers.delete(id)};
+        performance:{now:()=>++now},fetch:(_,options)=>{reports.push(JSON.parse(options.body));return Promise.resolve();},setInterval(){},
+        setTimeout:cb=>{timers.set(++gen,cb);return gen;},clearTimeout:id=>timers.delete(id)};
 vm.runInNewContext(SCRIPT,ctx);
 (async()=>{
  await dom.click();assert.equal(entered,1);
  sockets[0].onmessage({data:'old'});raf(1,{getViewerPose:()=>null});
+     assert.ok(online[0].ack_client_ms<online[0].callback_ms && online[0].callback_ms<online[0].send_ms);
  sockets[0].close();assert.equal(ended,0);assert.equal(timers.size,1);
  const cb=[...timers.values()][0];timers.clear();cb();
  raf(2,{getViewerPose:()=>null});assert.equal(online.length,1);
@@ -963,6 +1044,33 @@ vm.runInNewContext(SCRIPT,ctx);
  await session.end();assert.equal(ui.disabled,false);assert.equal(timers.size,0);assert.equal(entered,1);
  await dom.click();sockets[2].onmessage({data:'next'});raf(6,{getViewerPose:()=>null});
  assert.notEqual(online[4].room_id,online[0].room_id);assert.equal(online[4].room_revision,0);
+ const emulated={getViewerPose:()=>({emulatedPosition:true})};
+ now+=11000;raf(7,emulated);
+ assert.equal(ended,1);
+ assert.equal(online[5].head_tracking_problem,'emulated_position');
+ assert.equal(online[5].head,null);assert.equal(Object.keys(online[5].hands).length,0);
+ assert.match(reports[reports.length-1].detail,/方向追踪/);
+ now+=1500;raf(8,emulated);
+ assert.equal(ended,2);assert.equal(ui.disabled,false);
+ assert.equal(reports[reports.length-1].state,'retry_tracking');
+ assert.match(reports[reports.length-1].detail,/3DoF.*进入手柄追踪/);
+ assert.equal(online.length,6);
+
+ await dom.click();sockets[3].onmessage({data:'retry'});
+ const actual={getViewerPose:()=>({emulatedPosition:false,transform:{matrix:[1]}})};
+ raf(9,actual);
+ const room=online[online.length-1].room_id;
+ now+=100;raf(10,emulated);now+=1000;raf(11,actual);
+ assert.equal(ended,2);assert.equal(online[online.length-1].room_id,room);
+ raf(12,emulated);
+ session.visibilityState='visible-blurred';callbacks.visibilitychange[0]();
+ now+=20000;raf(13,emulated);
+ assert.equal(ended,2);
+ session.visibilityState='visible';callbacks.visibilitychange[0]();
+ raf(14,emulated);now+=11900;raf(15,emulated);
+ assert.equal(ended,2);
+ now+=200;raf(16,emulated);
+ assert.equal(ended,3);assert.equal(reports[reports.length-1].state,'retry_tracking');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """
     subprocess.run(['node','-e','const SCRIPT='+json.dumps(js)+';\n'+harness],check=True)

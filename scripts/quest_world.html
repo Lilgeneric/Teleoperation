@@ -8,10 +8,11 @@ const post=(name,value)=>fetch(name,{method:'POST',headers:{'Content-Type':'appl
 const reload=document.getElementById('reload');
 reload.onclick=()=>location.reload();
 let pageState='waiting',pendingHint=null;
+const LOST_HEAD_RETRY_MS=12000;
 function announce(){post('status',{state:pageState,shown:document.visibilityState==='visible',detail:statusText.textContent}).catch(()=>{});}
 function status(state,message){
   pageState=state;statusText.textContent=message;
-  clearTimeout(pendingHint);reload.hidden=state!=='error';
+  clearTimeout(pendingHint);reload.hidden=!['error','tracking_lost'].includes(state);
   if(state==='starting')pendingHint=setTimeout(()=>{
     reload.hidden=false;
     statusText.textContent='请查看头显中的系统确认框；若没有提示且仍无响应，可重新载入追踪页。';announce();
@@ -26,7 +27,8 @@ async function begin(){
   if(start.disabled)return;
   start.disabled=true;
   let session;
-  let connection=null,ack=null,retry=null,ended=false;
+  let connection=null,ack=null,ackClientMs=null,retry=null,ended=false;
+  let missingHeadSince=null,unusableSessionReason=null,reportedHeadProblem=null;
   try{
     status('starting','正在申请沉浸式追踪；如有系统弹窗，请在头显中确认。');
     session=await navigator.xr.requestSession('immersive-vr',{requiredFeatures:['local-floor']});
@@ -34,7 +36,12 @@ async function begin(){
       ended=true;ack=null;clearTimeout(retry);
       if(connection)connection.close();
       start.disabled=false;start.focus();
-      status('ended','头显已退出沉浸式追踪。选择上方按钮可重新进入。');
+      if(unusableSessionReason){
+        const reason=unusableSessionReason==='emulated_position'?'Quest 持续处于 3DoF':'Quest 持续未提供头显位置';
+        status('retry_tracking',`${reason}，已退出失效追踪。请确认头显位置追踪开启，再选择「进入手柄追踪」。`);
+      }else{
+        status('ended','头显已退出沉浸式追踪。选择上方按钮可重新进入。');
+      }
     });
     status('starting','正在取得房间坐标并初始化显示。');
     const space=await session.requestReferenceSpace('local-floor');
@@ -44,7 +51,10 @@ async function begin(){
     function interrupt(reason){generation++;changeReason=reason;}
     interrupt('session_start');
     space.addEventListener('reset',()=>{revision++;interrupt('space_reset');});
-    session.addEventListener('visibilitychange',()=>interrupt('visibility_change'));
+    session.addEventListener('visibilitychange',()=>{
+      missingHeadSince=null;
+      interrupt('visibility_change');
+    });
     const canvas=document.createElement('canvas');
     const gl=canvas.getContext('webgl',{xrCompatible:true});
     await gl.makeXRCompatible();
@@ -58,7 +68,8 @@ async function begin(){
       connection=ws;ack=null;
       ws.onmessage=event=>{
         if(ended || ws!==connection)return;
-        if(ack===null)status('tracking','房间追踪已连接，可在主机启动遥操。');
+        ackClientMs=performance.now();
+        if(ack===null)status('starting','主机已连接，正在等待头显和手柄的实际位置。');
         ack=event.data;delay=250;
       };
       ws.onclose=()=>{
@@ -70,16 +81,44 @@ async function begin(){
     }
     connect();
 
+    let callbackNumber=0;
     function frame(t,frame){
+      if(ended || unusableSessionReason)return;
+      const callbackMs=performance.now();
+      ++callbackNumber;
       session.requestAnimationFrame(frameLoop);
       gl.bindFramebuffer(gl.FRAMEBUFFER,layer.framebuffer);
       gl.clearColor(.03,.07,.08,1);gl.clear(gl.COLOR_BUFFER_BIT);
       const head=frame.getViewerPose(space), visible=session.visibilityState==='visible';
+      const headProblem=!visible?'hidden':!head?'no_pose':head.emulatedPosition?'emulated_position':null;
+      if(!headProblem || !visible){
+        missingHeadSince=null;
+      }else{
+        if(missingHeadSince===null)missingHeadSince=callbackMs;
+        if(callbackMs-missingHeadSince>=LOST_HEAD_RETRY_MS){
+          unusableSessionReason=headProblem;
+          session.end().catch(()=>status('error','无法结束旧追踪会话，请重新载入追踪页。'));
+          return;
+        }
+      }
       if(!ack || connection.readyState!==WebSocket.OPEN || connection.bufferedAmount>8192)return;
+      if(headProblem && (pageState!=='tracking_lost' || headProblem!==reportedHeadProblem)){
+        status('tracking_lost',headProblem==='emulated_position'?
+          'Quest 当前只有方向追踪。请在光线充足的房间恢复头显位置追踪。':
+          '正在等待有效头显位置。请保持浏览器在前台并让追踪摄像头看到房间。');
+      }else if(!headProblem && pageState!=='tracking'){
+        status('tracking','房间位置追踪已连接，可在主机启动遥操。');
+      }
+      reportedHeadProblem=headProblem;
       const hands={};
-      if(visible && head && !head.emulatedPosition){
+      let handTracking=false;
+      if(!headProblem){
         for(const input of session.inputSources){
           const pad=input.gamepad,side=input.handedness;
+          if(input.hand || input.profiles.includes('meta-fixed-hand') || input.profiles.includes('generic-fixed-hand')){
+            handTracking=true;
+            continue;
+          }
           if(!['left','right'].includes(side)||!input.gripSpace||!pad||pad.mapping!=='xr-standard'||pad.buttons.length<6||!input.profiles.some(p=>p.includes('oculus-touch')||p.includes('meta-quest-touch')))continue;
           const pose=frame.getPose(input.gripSpace,space);
           if(!pose||pose.emulatedPosition)continue;
@@ -87,7 +126,10 @@ async function begin(){
         }
       }
       connection.send(JSON.stringify({space:'local-floor',room_id:roomId,room_revision:revision,change_reason:changeReason,
-        ack,generation,frame:++frameNumber,device_ms:t,visible,hands,head:head&&!head.emulatedPosition?Array.from(head.transform.matrix):null}));
+        ack,ack_client_ms:ackClientMs,generation,frame:++frameNumber,device_ms:t,
+        callback_ms:callbackMs,callback_frame:callbackNumber,send_ms:performance.now(),
+        visible,head_tracking_problem:headProblem,hand_tracking:handTracking,hands,
+        head:!headProblem?Array.from(head.transform.matrix):null}));
     }
     const frameLoop=frame;
     session.requestAnimationFrame(frameLoop);
