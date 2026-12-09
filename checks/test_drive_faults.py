@@ -18,6 +18,51 @@ from nero_faults import DriverFaultMonitor, DriveFault, decode_driver_frame, mot
 from nero_feedback import REQUIRED_IDS
 
 
+def test_stale_drive_interlock_keeps_per_component_ages(tmp_path,monkeypatch):
+    import nero_drive_check as check
+    from quest_interlock import latch_interlock
+
+    monkeypatch.setattr(check.time,'time',lambda:100.)
+    joints = {joint:dict(kernel_timestamp_s=99.99) for joint in range(1,8)}
+    joints[4]['kernel_timestamp_s'] = 99.7
+    arm = SimpleNamespace(get_arm_status=lambda:SimpleNamespace(timestamp=99.985))
+    drives = SimpleNamespace(snapshot=lambda:dict(latest_drives=joints))
+    gripper = SimpleNamespace(snapshot=lambda:dict(latest=dict(kernel_timestamp_s=99.989)))
+    with pytest.raises(check.DriveFeedbackError,match='反馈已过期') as error:
+        check.snapshot(arm,drives,gripper)
+    details = dict(feedback_ages_s=error.value.feedback_ages_s,stage='during_worker')
+    fault = latch_interlock(tmp_path,'can1',str(error.value),details=details)
+    assert fault['details']['feedback_ages_s']['J4_drive'] == pytest.approx(.3)
+    assert fault['details']['feedback_ages_s']['controller'] == pytest.approx(.015)
+    assert latch_interlock(tmp_path,'can0','later') == fault
+
+
+def test_paired_drive_snapshot_uses_exact_frame_age_across_a_wall_clock_step(monkeypatch):
+    import nero_drive_check as check
+    from nero_feedback import DRIVER_IDS, FeedbackGate, STATUS_ID
+    from nero_gripper import GRIPPER_ID
+
+    clock = dict(monotonic=50.,wall=100.)
+    monkeypatch.setattr(check.time,'time',lambda:clock['wall'])
+    gate = FeedbackGate(monotonic=lambda:clock['monotonic'],wall_time=lambda:clock['wall'],
+                        extra_limits={GRIPPER_ID:.2})
+    for aid in (STATUS_ID,GRIPPER_ID,*DRIVER_IDS):
+        gate.observe(can.Message(arbitration_id=aid,timestamp=99.98,is_extended_id=False))
+    joints = {joint:dict(kernel_timestamp_s=99.98,foc_status_code=0x40) for joint in range(1,8)}
+    arm = SimpleNamespace(get_arm_status=lambda:SimpleNamespace(timestamp=99.98,msg=SimpleNamespace(arm_status=0,err_code=0)))
+    drives = SimpleNamespace(snapshot=lambda:dict(latest_drives=joints,first_fault=None))
+    gripper = SimpleNamespace(snapshot=lambda:dict(latest=dict(kernel_timestamp_s=99.98,enabled=True),first_fault=None))
+    clock.update(monotonic=50.02,wall=100.645)
+    with pytest.raises(check.DriveFeedbackError,match='反馈已过期'):
+        check.snapshot(arm,drives,gripper)
+    assert check.snapshot(arm,drives,gripper,feedback_gate=gate)['codes']==dict.fromkeys(range(1,8),0x40)
+    clock.update(monotonic=50.201,wall=100.)
+    with pytest.raises(check.DriveFeedbackError) as error:
+        check.snapshot(arm,drives,gripper,feedback_gate=gate)
+    assert error.value.feedback_ages_s['J1_drive']==pytest.approx(.221)
+    assert error.value.wall_feedback_ages_s['J1_drive']==pytest.approx(.02)
+
+
 @pytest.mark.parametrize('code,other,gripper,expected',[
     (0x30,0,False,1),(0,0,False,0),(0x70,0,False,None),
     (0x30,0x40,False,None),(0x30,0,True,None),(0x08,0,False,None)])
@@ -132,40 +177,53 @@ def load_live():
     return module
 
 
-def test_injected_collision_blocks_execute_before_model_or_any_setup_send(monkeypatch,tmp_path):
+@pytest.mark.parametrize(('certify','fault_during_proof'),[(False,False),(True,False),(True,True)])
+def test_injected_collision_blocks_execute_before_any_setup_send(monkeypatch,tmp_path,certify,fault_during_proof):
     live=load_live()
     import nero_readonly
     for folder in ['.state','config','data']: (tmp_path/folder).mkdir()
     site={key:True for key in ['base_fixed','independent_power_stop_reachable',
                              'non_hand_support_ready','hands_outside_workspace']}
     site['allowed_identification_channels']=['can1']
+    site['workspace_clearance_mm']={'can1':100}
     (tmp_path/'config/live_site.json').write_text(json.dumps(site))
     calls=[]
+    observations=[]
     class FakeArm:
         def get_firmware(self,**kw): return {'software_version':'1.22'}
         def disconnect(self): pass
-        def get_joint_angles(self): return SimpleNamespace(msg=[0.]*7,timestamp=time.time())
+        def get_joint_angles(self): pytest.fail('initial pose must not be taken after a drive fault')
         def get_joints_enable_status_list(self): return [True]*7
         def has_comm_error(self): return False
+        def get_arm_status(self): return None
         def __getattr__(self,name):
             pytest.fail(f'unexpected hardware/model call before rejecting collision: {name}')
     def fake_connect(channel,profile,allow_firmware,**kw):
         calls.append(allow_firmware)
         observer=kw.get('receive_observer')
         if observer:
+            observations.append(observer)
             for aid in REQUIRED_IDS:
                 if 0x261<=aid<=0x267:
-                    observer(frame(0x70 if aid==0x267 else 0x40,aid=aid))
+                    observer(frame(0x70 if aid==0x267 and not fault_during_proof else 0x40,aid=aid))
                 else:
                     observer(can.Message(arbitration_id=aid,data=bytes(8),is_extended_id=False,timestamp=time.time()))
         return FakeArm(),SimpleNamespace(sent=[])
     monkeypatch.setattr(nero_readonly,'connect_guarded',fake_connect)
     monkeypatch.setitem(sys.modules,'oculus_reader',SimpleNamespace(OculusReader=lambda **kw:pytest.fail('Quest must not start')))
-    monkeypatch.setattr(live,'Model',lambda:pytest.fail('model must not initialize before rejection'))
+    def fake_model():
+        if not fault_during_proof:
+            pytest.fail('model must not initialize before rejecting the initial drive fault')
+        def certificate():
+            observations[0](frame(0x70,aid=0x267))
+            return [{'pair_index':0}]
+        return SimpleNamespace(certify_adjacent_clearance=certificate,clearance_reuse=None)
+    monkeypatch.setattr(live,'Model',fake_model)
     monkeypatch.setattr(live,'ROOT',tmp_path)
     monkeypatch.setattr(live.time,'sleep',lambda _:None)
     monkeypatch.setattr(live.signal,'signal',lambda *args:None)
-    monkeypatch.setattr(sys,'argv',['nero_safe_teleop.py','--channel','can1','--execute'])
+    options = ['--profile','device','--site-clear','--certified-adjacent-clearance'] if certify else []
+    monkeypatch.setattr(sys,'argv',['nero_safe_teleop.py','--channel','can1','--execute',*options])
     assert live.main()==1
     report=json.loads(next((tmp_path/'data').glob('*/manifest.json')).read_text())
     assert 'collision_status, driver_error_status (0x70)' in report['error']

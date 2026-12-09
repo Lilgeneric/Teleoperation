@@ -2,6 +2,7 @@
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import fcntl
+import math
 import subprocess
 import time
 from typing import Optional
@@ -9,7 +10,8 @@ from typing import Optional
 import can
 from pyAgxArm import NeroFW
 from nero_faults import DriverFaultMonitor
-from nero_gripper import GripperFaultMonitor
+from nero_feedback import DRIVER_IDS, STATUS_ID
+from nero_gripper import GRIPPER_ID, GripperFaultMonitor
 from nero_readonly import ROOT, connect_guarded
 
 
@@ -26,17 +28,32 @@ def observed_drives(channel):
         arm.disconnect()
 
 
-def snapshot(arm, drives, grip):
+class DriveFeedbackError(RuntimeError):
+    def __init__(self, reason, *, wall_ages_s, ages_s=None):
+        super().__init__(reason)
+        self.feedback_ages_s = wall_ages_s if ages_s is None else ages_s
+        self.wall_feedback_ages_s = wall_ages_s
+
+
+def snapshot(arm, drives, grip, *, feedback_gate=None):
     status = arm.get_arm_status()
     states = drives.snapshot()
     latest = states['latest_drives']
     effector = grip.snapshot()
-    if status is None or set(latest) != set(range(1,8)) or not effector['latest']:
-        raise RuntimeError('关节、夹爪或控制器反馈不完整')
     now = time.time()
-    stamps = [p['kernel_timestamp_s'] for p in [*latest.values(), effector['latest']]]
-    if any(t is None or not -.005 <= now-t < .2 for t in [status.timestamp,*stamps]):
-        raise RuntimeError('关节、夹爪或控制器反馈已过期')
+    stamps = {'controller':(STATUS_ID,status.timestamp if status is not None else None),
+              'gripper':(GRIPPER_ID,(effector['latest'] or {}).get('kernel_timestamp_s'))}
+    stamps.update({f'J{joint}_drive':(aid,latest.get(joint,{}).get('kernel_timestamp_s'))
+                   for joint,aid in enumerate(DRIVER_IDS,1)})
+    wall_ages = {key:now-stamp if stamp is not None and math.isfinite(stamp) else None
+                 for key,(_,stamp) in stamps.items()}
+    if status is None or set(latest) != set(range(1,8)) or not effector['latest']:
+        raise DriveFeedbackError('关节、夹爪或控制器反馈不完整',wall_ages_s=wall_ages)
+    ages = (wall_ages if feedback_gate is None else
+            {key:feedback_gate.sample_timing(aid,stamp)[1] if wall_ages[key] is not None else None
+             for key,(aid,stamp) in stamps.items()})
+    if any(age is None or not -.005<=age<.2 for age in ages.values()):
+        raise DriveFeedbackError('关节、夹爪或控制器反馈已过期',wall_ages_s=wall_ages,ages_s=ages)
     return dict(codes={j:p['foc_status_code'] for j,p in latest.items()},
                 first_fault=states['first_fault'],gripper_fault=effector['first_fault'],
                 gripper_enabled=effector['latest']['enabled'],arm_status=int(status.msg.arm_status),
