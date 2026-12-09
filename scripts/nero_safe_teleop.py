@@ -6,6 +6,7 @@ the manufacturer's documentation says those operations can cause a raised arm
 to fall. This software is not a safety-rated emergency stop.
 """
 import argparse
+from collections import OrderedDict
 import fcntl
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -14,6 +15,7 @@ import json
 import math
 import os
 import re
+from itertools import product
 from pathlib import Path
 import signal
 import struct
@@ -27,7 +29,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/"scripts"))
 from nero_feedback import FeedbackGate, FollowClutch, REQUIRED_IDS, SOFT_LIMITS, HARD_LIMIT_S, JOINT_IDS, STATUS_ID
 from nero_faults import DriverFaultMonitor, DriveFault, motion_inhibit_reason
-from nero_gripper import (GripperSettings, GripperPlanner, GripperFaultMonitor, GRIPPER_ID, StaleGripperFeedback,
+from nero_gripper import (GripperSettings, GripperPlanner, ToggleGripperPlanner, GripperFaultMonitor,
+                          GRIPPER_ID, StaleGripperFeedback, TOGGLE_GRIPPER_SPEED_MM_S,
                           DEVICE_ENDPOINT_MARGIN_M, DEVICE_100MM_OPEN_MARGIN_M,
                           checked_gripper_width, trigger_value)
 # Keep the pose helpers available to existing scripts that import this module.
@@ -43,9 +46,24 @@ CONTROLLER_SPEED_PERCENT = 3           # SDK/controller speed percentage
 HAND_TRANSLATION_GAIN = .15            # hand10cm -> nominal TCP1.5cm
 INPUT_RECEIVE_TIMEOUT = .30
 CONTROL_PERIOD_S = .02
+CONTROL_MIN_WAIT_S = .002
+RIGHT_SUBMIT_PHASE_MS = 10.
+PREVIEW_FEEDBACK_LEAD_RESERVE_DEG = .01
 JOINT_MARGIN_RAD = .003
 TCP_OFFSET_M = (.1755,0.,-.0235)
 TCP_LEVER_M = math.hypot(*TCP_OFFSET_M)
+DEVICE_FOLLOW_LIMIT_RESERVE_DEG = 5.
+DEVICE_FOLLOW_LIMIT_ROTATION_SCALE = .25
+DEVICE_FOLLOW_LIMIT_CENTERING_GAIN = 12.
+
+
+def next_control_tick(scheduled, actual, now):
+    """Keep the monotonic phase through small wakes and rebase after an overrun."""
+    nominal = (actual if scheduled is None else scheduled) + CONTROL_PERIOD_S
+    earliest = max(actual + CONTROL_PERIOD_S - CONTROL_MIN_WAIT_S, now + CONTROL_MIN_WAIT_S)
+    if nominal < earliest:
+        return max(actual + CONTROL_PERIOD_S, now + CONTROL_MIN_WAIT_S), True
+    return nominal, False
 
 
 @dataclass(frozen=True)
@@ -244,7 +262,8 @@ def translation_signs():
 
 
 class ClutchReference:
-    def __init__(self, hand, tcp, basis, rotate, translation_basis=None):
+    def __init__(self, hand, tcp, basis, rotate, translation_basis=None, *, return_softening=(0.,0.),
+                 directional_return=0.):
         self.start_hand = self.hand = hand.copy()
         self.start_tcp = self.tcp = tcp.copy()
         self.nominal_hand,self.nominal_tcp=self.start_hand,self.start_tcp
@@ -252,11 +271,32 @@ class ClutchReference:
         self.basis = basis
         self.translation_basis = translation_basis
         self.rotate = rotate
+        self.return_softening = return_softening
+        if not 0.<=directional_return<=1.:
+            raise ValueError('directional return must be a fraction')
+        self.directional_return = directional_return
 
     @staticmethod
-    def _return_fraction(before,now,residual):
+    def _return_fraction(before,now,residual,softening=0.):
         if before<1e-12 or residual<1e-12:return 0.
-        return min(1.,max(0.,before-now)*min(1./before,.4/residual))
+        inward = max(0.,before-now)
+        fraction = min(1.,inward*min(1./before,.4/residual))
+        if softening:
+            ratio = min(1.,inward/softening)
+            fraction *= ratio*ratio*(3.-2.*ratio)
+        return fraction
+
+    @staticmethod
+    def _directional_fraction(step,residual,softening=0.):
+        magnitude = np.linalg.norm(residual)
+        if magnitude<1e-12:
+            return 0.
+        inward = max(0.,-float(step@residual)/magnitude)
+        fraction = min(1.,.4*inward/magnitude)
+        if softening:
+            ratio = min(1.,inward/softening)
+            fraction *= ratio*ratio*(3.-2.*ratio)
+        return fraction
 
     def targets(self, hand):
         ideal = fixed_target(self.start_hand, hand, self.start_tcp, self.basis, 1., self.rotate, self.translation_basis)
@@ -273,7 +313,10 @@ class ClutchReference:
             before=np.linalg.norm(self.hand[:3,3]-origin)
             now=np.linalg.norm(hand[:3,3]-origin)
             slip=nominal.translation-local.translation
-            frac=self._return_fraction(before,now,np.linalg.norm(slip))
+            frac=self._return_fraction(before,now,np.linalg.norm(slip),self.return_softening[0])
+            if self.directional_return:
+                along=self._directional_fraction(local.translation-self.tcp.translation,slip,self.return_softening[0])
+                frac+=self.directional_return*(along-frac)
             local.translation=local.translation+frac*slip
             from scipy.spatial.transform import Rotation
             if self.rotate:
@@ -285,7 +328,11 @@ class ClutchReference:
                 # independent of how the operator holds the controller.
                 before,now=before/TCP_LEVER_M,now/TCP_LEVER_M
             error=Rotation.from_matrix(nominal.rotation@local.rotation.T).as_rotvec()
-            frac=self._return_fraction(before,now,np.linalg.norm(error))
+            frac=self._return_fraction(before,now,np.linalg.norm(error),self.return_softening[1])
+            if self.directional_return and self.rotate:
+                turn = Rotation.from_matrix(local.rotation@self.tcp.rotation.T).as_rotvec()
+                along=self._directional_fraction(turn,error,self.return_softening[1])
+                frac+=self.directional_return*(along-frac)
             if frac:local.rotation=Rotation.from_rotvec(frac*error).as_matrix()@local.rotation
         return ideal,local
 
@@ -295,10 +342,15 @@ class ClutchReference:
         self.nominal_hand,self.nominal_tcp=self.hand,self.tcp
         self.projected=False
 
-    def commit(self,hand,target,accepted_tcp,limited):
+    def commit(self,hand,target,accepted_tcp,limited,*,limited_modalities=None):
         if limited or self.projected:
             self.hand=hand.copy()
             self.tcp=(accepted_tcp if limited else target).copy()
+            if limited and limited_modalities is not None:
+                if not limited_modalities[0]:
+                    self.tcp.translation = target.translation
+                if not limited_modalities[1]:
+                    self.tcp.rotation = target.rotation
             self.projected=True
 
 
@@ -407,16 +459,20 @@ class HorizontalCheck(VerticalCheck):
 
 class CommandGuard:
     """Allow only a scoped, exact target or capped ordinary-J setup/enable."""
-    def __init__(self, sender, audit, max_speed=CONTROLLER_SPEED_PERCENT, gripper_settings=None, before_scope=None):
+    def __init__(self, sender, audit, max_speed=CONTROLLER_SPEED_PERCENT, gripper_settings=None, before_scope=None,
+                 timing_audit=False, clock_ns=None):
         self.sender, self.audit, self.max_speed = sender, audit, max_speed
         self.gripper_settings = gripper_settings
         self.before_scope = before_scope
+        self.timing_audit = timing_audit
+        self.clock_ns = time.monotonic_ns if clock_ns is None else clock_ns
         self.lock = threading.RLock()
         self.operation = None
         self.expected = {}
+        self.first_send_deadline_ns = None
 
     @contextmanager
-    def scope(self, operation, target=None, width=None):
+    def scope(self, operation, target=None, width=None, *, first_send_deadline_ns=None):
         with self.lock:
             if self.before_scope:
                 self.before_scope(operation)
@@ -424,7 +480,8 @@ class CommandGuard:
             self.expected = {}
             if target is not None:
                 q = vector7(target)
-                values = [round(float(v) * 180 / math.pi * 1000) for v in q]
+                # Match the SDK's operation order at half-millidegree boundaries.
+                values = [round(float(v) * (180.0 / math.pi) * 1e3) for v in q]
                 self.expected = {aid: struct.pack('>ii', *values[i:i+2])
                                  for aid, i in [(0x155, 0), (0x156, 2), (0x157, 4)]}
                 self.expected[0x170] = struct.pack('>i', values[6]) + b'\0' * 4
@@ -434,11 +491,13 @@ class CommandGuard:
                     raise MotionRejected('gripper scope disabled or width outside configured range')
                 self.expected = {0x159: struct.pack('>iHBB',round(width*1e6),
                                       round(self.gripper_settings.force_n*1000),1,0)}
+            self.first_send_deadline_ns = first_send_deadline_ns
             try:
                 yield
             finally:
                 self.operation = None
                 self.expected = {}
+                self.first_send_deadline_ns = None
 
     def __call__(self, frame, timeout=None):
         with self.lock:
@@ -460,11 +519,159 @@ class CommandGuard:
             if not allowed:
                 self.audit('blocked_frame', id=hex(aid), data=payload.hex())
                 raise MotionRejected(f'blocked CAN frame {aid:#x}: {payload.hex()}')
+            record = dict(operation=self.operation, id=hex(aid), data=payload.hex())
+            if self.timing_audit or self.first_send_deadline_ns is not None:
+                now = self.clock_ns()
+                if self.first_send_deadline_ns is not None and now > self.first_send_deadline_ns:
+                    raise TargetStartExpired(self.first_send_deadline_ns, now)
+                if self.timing_audit:
+                    record['send_start_ns'] = now
+            # After transmission starts, let the ordinary guarded SDK sequence
+            # finish. Dropping a later frame would leave a partial MOVE_J.
             self.sender(frame, timeout=.05 if timeout is None else min(timeout, .05))
-            self.audit('sent_frame', operation=self.operation, id=hex(aid), data=payload.hex())
+            self.first_send_deadline_ns = None
+            if self.timing_audit:
+                record['send_return_ns'] = self.clock_ns()
+            self.audit('sent_frame', **record)
+
+
+class TargetStartExpired(MotionRejected):
+    """The first CAN frame was never presented to the sender."""
+
+    def __init__(self, deadline_ns, checked_ns):
+        super().__init__('waypoint expired before first MOVE_J frame')
+        self.deadline_ns = deadline_ns
+        self.checked_ns = checked_ns
+
+
+def submit_move_j(arm, guard, target, deadline_ns, stages=None):
+    with guard.scope('target', target, first_send_deadline_ns=deadline_ns):
+        if stages is not None:
+            stages['sdk_start_ns'] = guard.clock_ns()
+        try:
+            arm.move_j(target.tolist())
+        except RuntimeError as error:
+            # pyAgxArm wraps errors from comm.send. Preserve the distinction
+            # between a rejected first frame and a transport exception.
+            expiry = error if isinstance(error, TargetStartExpired) else error.__cause__
+            if not isinstance(expiry, TargetStartExpired):
+                raise
+            if stages is not None:
+                stages['first_frame_deadline_check_ns'] = expiry.checked_ns
+            if expiry is error:
+                raise
+            raise expiry from None
+        if stages is not None:
+            stages['sdk_end_ns'] = guard.clock_ns()
+    return guard.clock_ns()
+
+
+class CollisionClearanceReuse:
+    """Reuse per-pair separation only within a conservative joint-space bound."""
+
+    SLACK_M = .00025
+
+    def __init__(self, robot, *, refresh_on_miss=False):
+        self.robot = robot
+        self.refresh_on_miss = refresh_on_miss
+        self.active = np.flatnonzero(robot.geometry_data.activeCollisionPairs)
+        self.radius = np.zeros((len(self.active), robot.model.nq))
+        self.enabled = np.zeros(len(self.active), dtype=bool)
+        self.anchor = np.zeros_like(self.radius)
+        self.budget = np.zeros(len(self.active))
+        self.hits = np.zeros(len(self.active),dtype=np.int64)
+        self.queries = np.zeros_like(self.hits)
+        self.fallbacks = np.zeros_like(self.hits)
+        revolute = ('JointModelRX','JointModelRY','JointModelRZ')
+        if any(joint.shortname() not in revolute or joint.nq!=1 for joint in list(robot.model.joints)[1:]):
+            return
+
+        radii = [self.geometry_radii(shape) for shape in robot.geom.geometryObjects]
+        for row,index in enumerate(self.active):
+            pair = robot.geom.collisionPairs[int(index)]
+            first,second = radii[pair.first],radii[pair.second]
+            request = robot.geometry_data.distanceRequests[int(index)]
+            collision = robot.geometry_data.collisionRequests[int(index)]
+            if (first is None or second is None or float(collision.security_margin)!=0.
+                    or request.rel_err!=0. or request.abs_err!=0.
+                    or not 0.<=request.gjk_tolerance<=self.SLACK_M/10):
+                continue
+            # Shared joints rigidly move both meshes. Only the non-shared
+            # joints can decrease their mutual distance.
+            first_radius,first_mask = first
+            second_radius,second_mask = second
+            self.radius[row] = (first_radius+second_radius)*(first_mask ^ second_mask)
+            self.enabled[row] = True
+
+    def geometry_radii(self, shape):
+        model = self.robot.model
+        shape.geometry.computeLocalAABB()
+        box = shape.geometry.aabb_local
+        lower,upper = np.asarray(box.min_),np.asarray(box.max_)
+        if not (np.isfinite(lower).all() and np.isfinite(upper).all() and np.all(lower<=upper)):
+            return None
+        radius = max(np.linalg.norm(shape.placement.act(np.asarray(corner)))
+                     for corner in product(*zip(lower,upper)))
+        distances = np.zeros(model.nq)
+        ancestors = np.zeros(model.nq,dtype=bool)
+        joint = shape.parentJoint
+        while joint:
+            index = model.idx_qs[joint]
+            distances[index] = radius
+            ancestors[index] = True
+            radius += np.linalg.norm(model.jointPlacements[joint].translation)
+            joint = model.parents[joint]
+        return distances,ancestors
+
+    def remember(self, row, q):
+        robot = self.robot
+        if not self.enabled[row]:
+            return False
+        self.queries[row] += 1
+        try:
+            distance = robot.pin.computeDistance(robot.geom,robot.geometry_data,int(self.active[row])).min_distance
+        except ValueError:
+            self.enabled[row] = False
+            return False
+        if not math.isfinite(distance) or distance<=self.SLACK_M:
+            return False
+        self.anchor[row] = q
+        self.budget[row] = distance-self.SLACK_M
+        return True
+
+    def seed_at(self, q):
+        robot = self.robot
+        robot.pin.updateGeometryPlacements(robot.model,robot.data,robot.geom,robot.geometry_data,q)
+        for row in range(len(self.active)):
+            self.remember(row,q)
+
+    def collides(self, q):
+        robot = self.robot
+        displacement = np.einsum('ij,ij->i',np.abs(self.anchor-q),self.radius)
+        proven = self.enabled & (displacement<self.budget)
+        self.hits += proven
+        needs_check = np.flatnonzero(~proven)
+        if not len(needs_check):
+            return False
+        robot.pin.updateGeometryPlacements(robot.model,robot.data,robot.geom,robot.geometry_data,q)
+        for row in needs_check:
+            index = int(self.active[row])
+            if self.refresh_on_miss and self.remember(row,q):
+                continue
+            self.fallbacks[row] += 1
+            if robot.pin.computeCollision(robot.geom,robot.geometry_data,index):
+                return True
+        return False
+
+    def statistics(self):
+        return [dict(pair_index=int(index),certificate_hits=int(self.hits[row]),distance_queries=int(self.queries[row]),
+                     exact_collision_fallbacks=int(self.fallbacks[row]))
+                for row,index in enumerate(self.active)]
 
 
 class Model:
+    clearance_reuse = None
+
     def __init__(self):
         import pinocchio as pin
         from ament_index_python.packages import get_package_share_directory
@@ -493,6 +700,64 @@ class Model:
         for req in self.geometry_data.collisionRequests:
             req.break_distance = req.security_margin
         self.lower, self.upper = self.model.lowerPositionLimit, self.model.upperPositionLimit
+        self.collision_cache = None
+
+    def certify_adjacent_clearance(self):
+        """Certify always-separated adjacent pairs over the URDF joint interval."""
+        certified = []
+        axes = {'JointModelRX':0, 'JointModelRY':1, 'JointModelRZ':2}
+        for index,pair in enumerate(self.geom.collisionPairs):
+            first,second = (self.geom.geometryObjects[i] for i in (pair.first,pair.second))
+            if self.model.parents[second.parentJoint]==first.parentJoint:
+                first,second = second,first
+            child = first.parentJoint
+            if child==0 or self.model.parents[child]!=second.parentJoint:
+                continue
+            joint = self.model.joints[child]
+            axis = axes.get(joint.shortname())
+            if axis is None or joint.nq!=1:
+                continue
+            q_index = int(self.model.idx_qs[child])
+            low,high = (float(bounds[q_index]) for bounds in
+                        (self.model.lowerPositionLimit,self.model.upperPositionLimit))
+            request = self.geometry_data.distanceRequests[index]
+            security = float(self.geometry_data.collisionRequests[index].security_margin)
+            slack = .00025
+            if not (math.isfinite(low) and math.isfinite(high) and 0<high-low<=2*math.pi
+                    and request.rel_err==request.abs_err==0. and security==0.
+                    and 0.<=request.gjk_tolerance<=slack/10):
+                continue
+            first.geometry.computeLocalAABB()
+            box = first.geometry.aabb_local
+            lower,upper = np.asarray(box.min_),np.asarray(box.max_)
+            if not (np.isfinite(lower).all() and np.isfinite(upper).all() and np.all(lower<=upper)):
+                continue
+            perpendicular = [i for i in range(3) if i!=axis]
+            radius = max(np.linalg.norm(first.placement.act(np.asarray(corner))[perpendicular])
+                         for corner in product(*zip(lower,upper)))
+            count = math.ceil((high-low)/.02)
+            # Motion of a mesh point about this one joint is bounded by its
+            # perpendicular radius times the angle. A common ancestor motion
+            # does not change relative distance. Each angle has a sample at
+            # most half a cell away, with another 0.25 mm held in reserve.
+            half_cell_travel = radius*(high-low)/(2*count)
+            neutral = self.pin.neutral(self.model)
+            distances = []
+            for angle in np.linspace(low,high,count+1):
+                neutral[q_index] = angle
+                self.pin.updateGeometryPlacements(self.model,self.data,self.geom,self.geometry_data,neutral)
+                distances.append(float(self.pin.computeDistance(self.geom,self.geometry_data,index).min_distance))
+            if not all(math.isfinite(value) for value in distances):
+                continue
+            lower_bound = min(distances)-half_cell_travel-slack
+            if lower_bound<=0.:
+                continue
+            certified.append(dict(pair_index=index,geometry=[first.name,second.name],joint=self.model.names[child],
+                                  sweep_rad=[low,high],sample_count=count+1,radius_m=float(radius),
+                                  sampled_min_distance_m=min(distances),distance_lower_bound_m=float(lower_bound)))
+        for certificate in certified:
+            self.geometry_data.deactivateCollisionPair(certificate['pair_index'])
+        return certified
 
     def pose(self, q):
         self.pin.framesForwardKinematics(self.model, self.data, vector7(q))
@@ -507,10 +772,24 @@ class Model:
             kind = 'measured hard' if measured else 'command'
             raise MotionRejected(f'{kind} joint limit: J{j+1}={q[j]:.6f} rad, '
                                  f'allowed [{self.lower[j]+margin:.6f}, {self.upper[j]-margin:.6f}]')
-        self.pin.forwardKinematics(self.model, self.data, q)
-        self.pin.updateGeometryPlacements(self.model, self.data, self.geom, self.geometry_data)
-        if self.pin.computeCollisions(self.geom, self.geometry_data, True):
+        # Geometry is fixed for this model. Cache only exact successful joint
+        # vectors, after evaluating the current measured/command limits.
+        key = q.tobytes() if self.collision_cache is not None else None
+        if key is not None and key in self.collision_cache:
+            self.collision_cache.move_to_end(key)
+            return q
+        if self.clearance_reuse is None:
+            self.pin.forwardKinematics(self.model, self.data, q)
+            self.pin.updateGeometryPlacements(self.model, self.data, self.geom, self.geometry_data)
+            collision = self.pin.computeCollisions(self.geom, self.geometry_data, True)
+        else:
+            collision = self.clearance_reuse.collides(q)
+        if collision:
             raise MotionRejected('configured self-collision pair')
+        if key is not None:
+            self.collision_cache[key] = None
+            if len(self.collision_cache)>32:
+                self.collision_cache.popitem(last=False)
         return q
 
     def solve(self, target, seed, iterations=8):
@@ -733,6 +1012,68 @@ def plan_live_target(envelope, target, observed, dt):
         return envelope.last.copy(), str(error)
 
 
+def radial_segment_bound(first, last, curvature):
+    """Largest bound along an endpoint chord with bounded second derivative."""
+    worst_at = np.clip(.5 + (last-first)/max(curvature,1e-16),0.,1.)
+    return (1.-worst_at)*first + worst_at*last + .5*curvature*worst_at*(1.-worst_at)
+
+
+class LinkTravelLimit:
+    """Bound the travel of corresponding points on modeled links from the session origin."""
+
+    def __init__(self, model, origin, radius_m):
+        revolute = ('JointModelRX','JointModelRY','JointModelRZ')
+        if any(joint.shortname() not in revolute for joint in list(model.model.joints)[1:]):
+            raise MotionRejected('link workspace requires a revolute arm model')
+        self.model = model
+        self.geometry_data = model.pin.GeometryData(model.geom)
+        self.radius_m = radius_m
+        corners = []
+        longest_point_offset = 0.
+        for obj in model.geom.geometryObjects:
+            obj.geometry.computeLocalAABB()
+            bounds = obj.geometry.aabb_local
+            points = np.array(list(product(*zip(bounds.min_,bounds.max_))))
+            if points.shape != (8,3) or not np.isfinite(points).all():
+                raise MotionRejected(f'invalid geometry bounds for {obj.name}')
+            corners.append(points)
+            in_parent = points@obj.placement.rotation.T+obj.placement.translation
+            longest_point_offset = max(longest_point_offset,np.linalg.norm(in_parent,axis=1).max())
+        if not corners:
+            raise MotionRejected('missing link geometry for follow workspace')
+        self.corners = np.array(corners)
+        self.chain_length_m = (longest_point_offset +
+                               sum(np.linalg.norm(p.translation) for p in model.model.jointPlacements))
+        self.origin_points = self.world_points(origin)
+        self.recent = OrderedDict()
+
+    def world_points(self, q):
+        model = self.model
+        model.pin.updateGeometryPlacements(model.model,model.data,model.geom,self.geometry_data,q)
+        rotations = np.array([pose.rotation for pose in self.geometry_data.oMg])
+        translations = np.array([pose.translation for pose in self.geometry_data.oMg])
+        return self.corners@rotations.transpose(0,2,1)+translations[:,None,:]
+
+    def displacement(self, q):
+        key = q.tobytes()
+        if key not in self.recent:
+            self.recent[key] = np.linalg.norm(self.world_points(q)-self.origin_points,axis=2)
+            if len(self.recent)>6:
+                self.recent.popitem(last=False)
+        return self.recent[key]
+
+    def check_segment(self, start, end):
+        first = self.displacement(start)
+        last = self.displacement(end)
+        # The point displacement is affine over each mesh's bounding box at
+        # any fixed time. Its norm is convex, so the eight corners enclose it.
+        # Each fixed offset along the revolute chain has a curvature bound
+        # of its length times the square of the total joint turn.
+        curvature = self.chain_length_m * np.abs(end-start).sum()**2
+        if np.any(radial_segment_bound(first,last,curvature) > np.maximum(self.radius_m,first)+1e-10):
+            raise WorkspaceBoundary('session link workspace boundary')
+
+
 class DeviceEnvelope(Envelope):
     """Short joint waypoints with a bounded differential IK warm-started at the last command."""
     PROJECTED = 'reachable portion of hand motion'
@@ -740,14 +1081,41 @@ class DeviceEnvelope(Envelope):
     SINGULAR_DAMPING = .060
     SINGULAR_SCALE = .060
     POSTURE_GAIN = .75
+    LIMIT_AVOIDANCE_MARGIN_RAD = math.radians(10.)
+    LIMIT_TRANSLATION_START_M_S = .04
+    LIMIT_TRANSLATION_FULL_M_S = .16
     EXCURSION_SCALE_RAD = 1.05
-    def __init__(self, model, origin, *args, posture_window_deg=0, **kwargs):
+    IK_ITERATIONS = 3
+    record_projection_modalities = False
+    LEAD_COMPARISON_TOL_RAD = 1e-10
+    def __init__(self, model, origin, *args, posture_window_deg=0, step_speed_limits=None,
+                 feedback_lead_taper=None, feedback_lead_reserve_rad=0., soft_joint_margin_deg=0.,
+                 mixed_rotation_scale=1., synchronized_task_step=False, limit_rotation_scale=1.,
+                 limit_centering_gain=0.,
+                 workspace_radius_m=None, link_workspace_radius_m=None, joint_limit_reserve_deg=0., **kwargs):
         from scipy.optimize import lsq_linear
         self.box_solve = lsq_linear
         self.limited_joints = ()
         super().__init__(model, origin, *args, **kwargs)
         self.last = self.hold_at(origin)
         self.posture_window = math.radians(posture_window_deg)
+        self.step_speed_limits = step_speed_limits
+        self.feedback_lead_taper = feedback_lead_taper
+        self.feedback_lead_reserve_rad = feedback_lead_reserve_rad
+        self.soft_joint_margin = math.radians(soft_joint_margin_deg)
+        self.mixed_rotation_scale = mixed_rotation_scale
+        self.synchronized_task_step = synchronized_task_step
+        self.limit_rotation_scale = limit_rotation_scale
+        self.limit_centering_gain = limit_centering_gain
+        self.workspace_radius_m = workspace_radius_m
+        self.workspace_limited = False
+        self.joint_limit_reserve = math.radians(joint_limit_reserve_deg)
+        self.link_workspace = (LinkTravelLimit(model,self.origin,link_workspace_radius_m)
+                               if link_workspace_radius_m is not None else None)
+        if workspace_radius_m is not None:
+            # The TCP is a fixed frame on the last link of the revolute chain.
+            self.tcp_chain_length_m = (np.linalg.norm(model.tool.translation) +
+                                       sum(np.linalg.norm(p.translation) for p in model.model.jointPlacements))
 
     def hold_at(self, measured):
         self.model.validate(measured, measured=True)
@@ -760,26 +1128,84 @@ class DeviceEnvelope(Envelope):
     def check(self, q):
         self.model.validate(q)
 
+    def joint_bounds(self, start):
+        low = self.model.lower + JOINT_MARGIN_RAD
+        high = self.model.upper - JOINT_MARGIN_RAD
+        if self.joint_limit_reserve:
+            reserve = np.minimum(self.joint_limit_reserve, (self.model.upper-self.model.lower)/4.)
+            low = np.maximum(low, np.minimum(start, self.model.lower+reserve))
+            high = np.minimum(high, np.maximum(start, self.model.upper-reserve))
+        if self.posture_window:
+            # Stay or move inward if a measured hold is already outside the
+            # software window. Never move to a limit solely to enter the box.
+            low = np.maximum(low, np.minimum(start, self.origin-self.posture_window))
+            high = np.minimum(high, np.maximum(start, self.origin+self.posture_window))
+        return low,high
+
     def _path(self, start, end, measured):
+        if self.workspace_radius_m is not None or self.joint_limit_reserve:
+            low,high = self.joint_bounds(start)
+            if np.any(end<low-1e-10) or np.any(end>high+1e-10):
+                raise WorkspaceBoundary('session soft joint boundary')
+        if self.workspace_radius_m is not None and not np.array_equal(start,end):
+            center = self.start_pose.translation
+            first = np.linalg.norm(self.model.pose(start).translation-center)
+            last = np.linalg.norm(self.model.pose(end).translation-center)
+            allowed = max(self.workspace_radius_m,first)
+            # The deviation of TCP motion from the endpoint chord is
+            # bounded by M*t*(1-t)/2 for this revolute joint segment.
+            curvature = self.tcp_chain_length_m * np.abs(end-start).sum()**2
+            if radial_segment_bound(first,last,curvature) > allowed + 1e-10:
+                raise WorkspaceBoundary('session TCP workspace boundary')
+        if self.link_workspace is not None and not np.array_equal(start,end):
+            self.link_workspace.check_segment(start,end)
         count = math.ceil(np.max(np.abs(end-start)) / .02)
         # The observed endpoint is checked on receipt. Convex interpolation
         # goes inward through any command reserve and stays inside hard bounds.
         for step in range(1, count):
             self.model.validate(start + (end-start)*(step/count), measured=measured)
 
+    def feedback_lead_bounds(self, observed, previous=None):
+        lead = self.model.joint_speed*(2*CONTROL_PERIOD_S)
+        lower,upper = observed-lead,observed+lead
+        if previous is not None and self.feedback_lead_reserve_rad:
+            # A new target leaves space for the next encoder sample. If the
+            # reserve was consumed, allow holding the prior target inside the
+            # hard bounds and accepting inward motion.
+            reserve = np.minimum(lead,self.feedback_lead_reserve_rad)
+            lower = np.maximum(lower,np.minimum(lower+reserve,previous))
+            upper = np.minimum(upper,np.maximum(upper-reserve,previous))
+        return lower,upper
+
+    def feedback_lead_excess(self, command, observed):
+        # Use the same additive bounds as the planner. Subtracting observed
+        # from a waypoint on an accepted bound can round past the lead.
+        lower,upper = self.feedback_lead_bounds(observed)
+        return np.maximum(lower-command,command-upper)
+
+    def outside_feedback_lead(self, command, observed):
+        return np.any(self.feedback_lead_excess(command,observed)>self.LEAD_COMPARISON_TOL_RAD)
+
+    def step_speeds(self):
+        speed,tcp_speed = self.model.joint_speed,self.model.linear_speed
+        if self.step_speed_limits is not None:
+            joint_limit,tcp_limit = self.step_speed_limits
+            speed,tcp_speed = np.minimum(speed,joint_limit),min(tcp_speed,tcp_limit)
+        return speed,tcp_speed
+
     def fit_latest_feedback(self, start, candidate, observed, dt):
         """Shorten this same planned segment if a newer encoder sample moved its lead box."""
-        lead=self.model.joint_speed*(2*CONTROL_PERIOD_S)
-        if np.any(np.abs(start-observed)>lead):
+        if self.outside_feedback_lead(start,observed):
             return None
         delta=candidate-start
         moving=np.abs(delta)>1e-12
         if not np.any(moving):return None
-        edge=observed+np.sign(delta)*lead
+        lower,upper = self.feedback_lead_bounds(observed,start)
+        edge = np.where(delta>0,upper,lower)
         fraction=np.clip(np.min(((edge-start)[moving])/delta[moving]),0.,1.)
         goal=start+fraction*delta
-        if np.any(np.abs(goal-observed)>lead+1e-10):return None
-        max_tcp=self.model.linear_speed*min(max(0.,dt),CONTROL_PERIOD_S)
+        if self.outside_feedback_lead(goal,observed):return None
+        max_tcp=self.step_speeds()[1]*min(max(0.,dt),CONTROL_PERIOD_S)
         if np.linalg.norm(self.model.pose(goal).translation-self.model.pose(start).translation)>max_tcp+1e-10:
             return None
         try:
@@ -790,35 +1216,83 @@ class DeviceEnvelope(Envelope):
             return None
         return goal
 
-    def plan(self, target, observed, dt):
+    def ramp_velocity(self, travel, interval):
+        dv = self.model.joint_acc*interval
+        return self.velocity+np.clip(travel/interval-self.velocity,-dv,dv)
+
+    def plan(self, target, observed, dt, *, cpu_timing=None):
+        if cpu_timing is not None:
+            phase_start = time.thread_time_ns()
         self.limited_joints = ()
+        self.limited_modalities = (True,True)
+        self.workspace_limited = False
         speed = self.model.joint_speed
         interval = min(max(dt, 0.), CONTROL_PERIOD_S)
-        step = speed * interval
-        max_travel = self.model.linear_speed * interval
-        lead = speed * (2 * CONTROL_PERIOD_S)
-        low = np.maximum.reduce((self.model.lower + JOINT_MARGIN_RAD, self.last-step, observed-lead))
-        high = np.minimum.reduce((self.model.upper - JOINT_MARGIN_RAD, self.last+step, observed+lead))
-        if self.posture_window:
-            # A measured HOLD outside this preferred window can stay or go
-            # inward. Never snap a displaced arm back to a previous posture.
-            low=np.maximum(low,np.minimum(self.last,self.origin-self.posture_window))
-            high=np.minimum(high,np.maximum(self.last,self.origin+self.posture_window))
+        step_speed,tcp_speed = self.step_speeds()
+        step = step_speed * interval
+        max_travel = tcp_speed * interval
+        backward_step = forward_step = step
+        if self.feedback_lead_taper is not None:
+            # Near the feedback boundary, taper the remaining outward step.
+            # Inward travel retains its existing speed and geometry checks.
+            lead = speed * (2 * CONTROL_PERIOD_S)
+            error = self.last-observed
+            ratio = np.clip((lead-np.abs(error))/(lead*(1.-self.feedback_lead_taper)),0.,1.)
+            outward = step*ratio*ratio*(3.-2.*ratio)
+            backward_step = np.where(error<0,outward,step)
+            forward_step = np.where(error>0,outward,step)
+        lead_lower,lead_upper = self.feedback_lead_bounds(observed,self.last)
+        joint_low,joint_high = self.joint_bounds(self.last)
+        low = np.maximum.reduce((joint_low, self.last-backward_step, lead_lower))
+        high = np.minimum.reduce((joint_high, self.last+forward_step, lead_upper))
         if np.any(low > high):
             # Abnormal command/encoder separation needs a fresh measured clutch.
             raise FollowInterruption('joint command separated from feedback')
 
         q = self.last.copy()
         pin = self.model.pin
-        start_xyz = self.model.pose(q).translation.copy()
-        delta = target.translation-start_xyz
-        distance = np.linalg.norm(delta)
+        start_pose = self.model.pose(q)
+        start_xyz = start_pose.translation.copy()
         waypoint = target.copy()
+        if self.workspace_radius_m is not None:
+            center = self.start_pose.translation
+            radial = waypoint.translation-center
+            requested = np.linalg.norm(radial)
+            allowed = max(self.workspace_radius_m,np.linalg.norm(start_xyz-center))
+            if requested > allowed:
+                waypoint.translation = center + radial*(allowed/requested)
+                self.workspace_limited = True
+        delta = waypoint.translation-start_xyz
+        distance = np.linalg.norm(delta)
         if distance > max_travel:
-            waypoint.translation = start_xyz + delta*(max_travel/distance)
+            fraction = max_travel/distance
+            waypoint.translation = start_xyz + delta*fraction
+            if self.synchronized_task_step:
+                relative = start_pose.rotation.T@target.rotation
+                waypoint.rotation = start_pose.rotation@pin.exp3(fraction*pin.log3(relative))
         # Express rotation in equivalent TCP displacement using the actual tool offset.
-        lever = np.linalg.norm(self.model.tool.translation)
-        for iteration in range(3):
+        tool_lever = np.linalg.norm(self.model.tool.translation)
+        lever = tool_lever
+        if self.mixed_rotation_scale < 1. and max_travel>0.:
+            load = np.clip(2.*distance/max_travel-1.,0.,1.)
+            lever *= 1.-(1.-self.mixed_rotation_scale)*load
+        if self.limit_rotation_scale < 1. and interval>0.:
+            # When moving near a joint bound, favor the requested translation
+            # over the competing wrist rotation. Keep ordinary wrist tracking
+            # for stationary and slow translations.
+            clearance = float(np.minimum(q-joint_low,joint_high-q).min())
+            proximity = float(np.clip(1.-clearance/self.LIMIT_AVOIDANCE_MARGIN_RAD,0.,1.))
+            onset = self.LIMIT_TRANSLATION_START_M_S
+            ramp = self.LIMIT_TRANSLATION_FULL_M_S-onset
+            moving = float(np.clip((distance/interval-onset)/ramp,0.,1.))
+            lever *= 1.-(1.-self.limit_rotation_scale)*proximity**2*moving
+        if cpu_timing is not None:
+            now = time.thread_time_ns()
+            cpu_timing['constraints_ns'] = now-phase_start
+            cpu_timing['bvls_ns'] = 0
+            cpu_timing['bvls_calls'] = 0
+            phase_start = now
+        for iteration in range(self.IK_ITERATIONS):
             current = self.model.pose(q)
             linear = current.rotation.T @ (waypoint.translation-current.translation)
             angular = pin.log3(current.rotation.T @ waypoint.rotation)
@@ -832,9 +1306,19 @@ class DeviceEnvelope(Envelope):
                 # Freeze that preference for the tick, including all IK iterations.
                 _,singular,vt=np.linalg.svd(jac,full_matrices=True)
                 null=vt[-1]
-                motion=np.linalg.norm(np.r_[linear/lever,angular])
+                motion=np.linalg.norm(np.r_[linear/tool_lever,angular])
                 offset=self.origin-self.last
                 weights=1+(offset/self.EXCURSION_SCALE_RAD)**2
+                if self.limit_centering_gain:
+                    # Pull away from close bounds only in the redundant
+                    # direction. The box and joint-path checks still apply.
+                    margin=np.minimum(self.LIMIT_AVOIDANCE_MARGIN_RAD,(joint_high-joint_low)/4.)
+                    inside=np.clip(q,joint_low+margin,joint_high-margin)
+                    offset+=self.limit_centering_gain*(inside-q)
+                if self.soft_joint_margin:
+                    reserve = np.minimum(q-self.model.lower,self.model.upper-q)-JOINT_MARGIN_RAD
+                    proximity_to_limit = np.clip(1.-reserve/self.soft_joint_margin,0.,1.)
+                    weights *= 1.+3.*proximity_to_limit**2
                 null_offset=((weights*null)@offset)/(weights@(null**2))
                 correction=null_offset*(-math.expm1(-self.POSTURE_GAIN*interval))
                 preferred=self.last+null*np.clip(correction,-motion,motion)
@@ -853,11 +1337,20 @@ class DeviceEnvelope(Envelope):
                 b = error-system[:, ~free] @ dq[~free]
                 update = np.linalg.lstsq(a, b, rcond=None)[0]
                 if np.any(update < lo[free]) or np.any(update > hi[free]):
+                    if cpu_timing is not None:
+                        bvls_start = time.thread_time_ns()
                     update = self.box_solve(a, b, bounds=(lo[free],hi[free]), method='bvls').x
+                    if cpu_timing is not None:
+                        cpu_timing['bvls_ns'] += time.thread_time_ns()-bvls_start
+                        cpu_timing['bvls_calls'] += 1
                 dq[free] = update
             q = np.clip(q+dq, low, high)
             if np.max(np.abs(dq)) < 1e-6:
                 break
+        if cpu_timing is not None:
+            now = time.thread_time_ns()
+            cpu_timing['ik_ns'] = now-phase_start
+            phase_start = now
 
         # Numerical IK trials do not go to the controller. Check the actual
         # waypoint and both traversed joint segments before accepting it.
@@ -877,9 +1370,12 @@ class DeviceEnvelope(Envelope):
             # Ramp the commanded velocity at the measured drive settings. A
             # stop/reversal must never coast past the current waypoint.
             travel=q-self.last
-            dv=self.model.joint_acc*interval
-            v=self.velocity+np.clip(travel/interval-self.velocity,-dv,dv)
+            v=self.ramp_velocity(travel,interval)
             q=self.last+np.clip(v*interval,np.minimum(0.,travel),np.maximum(0.,travel))
+        if cpu_timing is not None:
+            now = time.thread_time_ns()
+            cpu_timing['tcp_step_ns'] = now-phase_start
+            phase_start = now
         for fraction in (1., .5, .25):
             goal = q.copy() if fraction==1. else self.last + fraction*(q-self.last)
             if np.any(goal < low-1e-12) or np.any(goal > high+1e-12):
@@ -892,19 +1388,21 @@ class DeviceEnvelope(Envelope):
                 self._path(observed, goal, measured=True)
                 if not np.array_equal(observed, self.last):
                     self._path(self.last, goal, measured=False)
+            except WorkspaceBoundary:
+                self.workspace_limited = True
+                continue
             except MotionRejected:
                 continue
             self.velocity=(goal-self.last)/interval if interval>0 else np.zeros(7)
             self.last = goal.copy()
             # A normal acceleration ramp is temporary. Retain the clutch
             # target until geometry or the encoder lead actually clips it.
-            projected = (fraction!=1. or np.linalg.norm(target.translation-geometric_pose.translation) > .0005 or
-                         np.linalg.norm(pin.log3(geometric_pose.rotation.T @ target.rotation)) > .002)
-            lower_stop = goal <= self.model.lower+JOINT_MARGIN_RAD+1e-10
-            upper_stop = goal >= self.model.upper-JOINT_MARGIN_RAD-1e-10
-            if self.posture_window:
-                lower_stop |= goal <= self.origin-self.posture_window+1e-10
-                upper_stop |= goal >= self.origin+self.posture_window-1e-10
+            position_limited = np.linalg.norm(target.translation-geometric_pose.translation) > .0005
+            rotation_limited = (self.record_projection_modalities or (fraction==1. and not position_limited)) and (
+                np.linalg.norm(pin.log3(geometric_pose.rotation.T @ target.rotation)) > .002)
+            projected = fraction!=1. or position_limited or rotation_limited or self.workspace_limited
+            lower_stop = goal <= joint_low+1e-10
+            upper_stop = goal >= joint_high-1e-10
             if np.any(lower_stop | upper_stop):
                 # The residual in the task points outward only for binding axes.
                 # Drop that residual even below the usual TCP projection tolerance
@@ -916,15 +1414,69 @@ class DeviceEnvelope(Envelope):
                 active = (lower_stop & (push < -1e-10)) | (upper_stop & (push > 1e-10))
                 self.limited_joints = tuple(f'J{i+1} {"min" if lower_stop[i] else "max"}' for i in np.flatnonzero(active))
                 projected = projected or bool(self.limited_joints)
+            if self.record_projection_modalities and fraction==1. and not self.limited_joints:
+                self.limited_modalities = (position_limited,rotation_limited)
+            if cpu_timing is not None:
+                cpu_timing['waypoint_validation_ns'] = time.thread_time_ns()-phase_start
             return goal, self.PROJECTED if projected else None
-        if np.any(np.abs(self.last-observed) > lead):
+        if self.outside_feedback_lead(self.last,observed):
             raise FollowInterruption('no collision-free waypoint inside the feedback lead')
         try:
             self._path(observed, self.last, measured=True)
         except MotionRejected as error:
             raise FollowInterruption('measured return path blocked') from error
         self.velocity=np.zeros(7)
-        return self.last.copy(), 'joint path blocked'
+        if cpu_timing is not None:
+            cpu_timing['waypoint_validation_ns'] = time.thread_time_ns()-phase_start
+        return self.last.copy(), self.PROJECTED if self.workspace_limited else 'joint path blocked'
+
+
+class TaskRampEnvelope(DeviceEnvelope):
+    """Allocate the existing joint acceleration box against the requested TCP step."""
+
+    def __init__(self, *args, damping, blend=1., separate_errors=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.task_ramp_damping = damping
+        self.task_ramp_blend = blend
+        self.task_ramp_separate_errors = separate_errors
+
+    def ramp_velocity(self, travel, interval):
+        acceleration_step = self.model.joint_acc * interval
+        requested = travel / interval
+        lower = np.minimum(requested, 0.)
+        upper = np.maximum(requested, 0.)
+        low = np.clip(self.velocity - acceleration_step, lower, upper)
+        high = np.clip(self.velocity + acceleration_step, lower, upper)
+        ordinary = np.clip(requested, low, high)
+        free = high - low > 1e-10
+        if not np.any(free) or np.array_equal(ordinary, requested):
+            return ordinary
+
+        pin = self.model.pin
+        jacobian = pin.computeFrameJacobian(self.model.model, self.model.data, self.last, self.model.frame,
+                                           pin.ReferenceFrame.LOCAL).copy()
+        jacobian[3:] *= np.linalg.norm(self.model.tool.translation)
+        # Keep the ordinary ramp as a regularizer. Only change its allocation
+        # when that reduces first-order task error within the same bounds.
+        task = jacobian @ requested - jacobian[:, ~free] @ ordinary[~free]
+        damp = self.task_ramp_damping
+        system = np.vstack((jacobian[:, free], damp*np.eye(int(free.sum()))))
+        target = np.r_[task, damp*ordinary[free]]
+        solved = self.box_solve(system, target, bounds=(low[free], high[free]), method='bvls')
+        if solved.success:
+            change = np.clip(solved.x, low[free], high[free]) - ordinary[free]
+            blend = self.task_ramp_blend
+            if self.task_ramp_separate_errors:
+                # Restrict the convex interpolation to steps that reduce
+                # (or preserve) both squared first-order task residuals.
+                residual = (jacobian @ (ordinary-requested)).reshape(2,3)
+                effect = (jacobian[:,free] @ change).reshape(2,3)
+                squared = np.einsum('ij,ij->i',effect,effect)
+                linear = 2.*np.einsum('ij,ij->i',residual,effect)
+                limits = np.divide(-linear,squared,out=np.full(2,np.inf),where=squared>1e-20)
+                blend = np.clip(limits.min(),0.,blend)
+            ordinary[free] += blend*change
+        return ordinary
 
 
 def device_config(settings):
@@ -940,6 +1492,43 @@ def device_config(settings):
                 grip_filter=dict(min_hz=GripFilter.MIN_HZ,max_hz=GripFilter.MAX_HZ,speed_hz=GripFilter.SPEED_HZ,
                                  position_beta=GripFilter.POSITION_BETA,rotation_beta=GripFilter.ROTATION_BETA),
                 headset_mode=settings.headset_mode)
+
+
+class ResearchClutch:
+    """Finite recorded follow press, evaluated against fresh encoder feedback."""
+
+    def __init__(self, model, start, data, count, *, step_speed_limits=None):
+        self.samples = [(float(stamp),np.asarray(hand,dtype=float)) for stamp,hand in data['samples']]
+        if len(self.samples)!=count or not self.samples:
+            raise MotionRejected('research control samples disagree with the approved test window')
+        first_stamp,first_hand = self.samples[0]
+        for index,(stamp,hand) in enumerate(self.samples):
+            if (not math.isfinite(stamp) or index and stamp<self.samples[index-1][0] or hand.shape!=(4,4)
+                    or not np.isfinite(hand).all() or not np.allclose(hand[3],[0,0,0,1],atol=1e-7)):
+                raise MotionRejected('invalid research Quest sample or timestamp')
+        basis = np.asarray(data['basis'],dtype=float)
+        translation = np.asarray(data['translation_basis'],dtype=float)
+        for matrix in (basis,translation):
+            if matrix.shape!=(3,3) or not np.allclose(matrix.T@matrix,np.eye(3),atol=1e-5):
+                raise MotionRejected('invalid research mapping')
+        self.model = model
+        self.envelope = DeviceEnvelope(model,vector7(data['posture_origin_rad']),step_speed_limits=step_speed_limits)
+        if data['ik_iterations'] not in (1,2,3):
+            raise MotionRejected('invalid research iteration count')
+        self.envelope.IK_ITERATIONS = data['ik_iterations']
+        self.envelope.last = vector7(start).copy()
+        self.reference = ClutchReference(first_hand,model.pose(start),basis,data['rotation'],translation)
+        self.grip = GripFilter(model.pin,first_hand,first_stamp)
+
+    def __call__(self, index, measured):
+        stamp,hand = self.samples[index]
+        filtered = self.grip.sample(hand,stamp)
+        _,requested = self.reference.targets(filtered)
+        goal,blocked = self.envelope.plan(requested,measured,CONTROL_PERIOD_S)
+        if blocked and blocked!=DeviceEnvelope.PROJECTED:
+            raise MotionRejected('research IK rejected waypoint: '+blocked)
+        self.reference.commit(filtered,requested,self.model.pose(goal),bool(blocked))
+        return goal
 
 
 class ReturnEnvelope(Envelope):
@@ -961,7 +1550,7 @@ class ReturnEnvelope(Envelope):
             raise MotionRejected('return path would move farther outward')
 
 
-def require_site(config, channel, workspace_mm=5):
+def require_site(config, channel, workspace_mm=5, *, supervised_workspace_mm=0):
     reason = motion_inhibit_reason(config, channel)
     if reason:
         raise MotionRejected(f'该通道已暂停运动：{channel}: {reason}；需完成现场恢复，不能直接重试')
@@ -974,7 +1563,8 @@ def require_site(config, channel, workspace_mm=5):
     clearance = config.get('workspace_clearance_mm', {}).get(channel, 0)
     if channel in config.get('workspace_100mm_clearance_confirmed_channels', []):
         clearance = max(clearance, 100)
-    if workspace_mm > max(5, clearance):
+    clearance = max(5,clearance,supervised_workspace_mm)
+    if workspace_mm > clearance:
         raise MotionRejected(f'该通道尚未确认{workspace_mm/10:g}厘米净空（已确认{clearance/10:g}厘米）')
 
 
@@ -996,12 +1586,13 @@ def main():
     parser.add_argument('--translation-gain', type=float, default=HAND_TRANSLATION_GAIN, help='ideal hand-to-TCP translation ratio,0.01..1;1does not guarantee actual speed matching')
     parser.add_argument('--input-timeout-ms', type=float, default=INPUT_RECEIVE_TIMEOUT*1000, help='Quest receive-age timeout,50..300ms')
     parser.add_argument('--headset-mode', choices=['desktop','worn'], default=None, help='desktop temporarily keeps Quest awake off-face;worn uses normal sensor behavior')
-    parser.add_argument('--gripper', action='store_true', help='follow the selected hand index trigger while A/X is held')
+    parser.add_argument('--gripper', action='store_true', help='control the gripper with the index trigger while A/X is held')
     parser.add_argument('--no-gripper', action='store_false', dest='gripper')
     parser.add_argument('--gripper-max-width-mm', type=float, choices=[70.,100.], default=70., help='hardware configured stroke; query device before changing')
     parser.add_argument('--gripper-open-mm', type=float, default=70.)
     parser.add_argument('--gripper-closed-mm', type=float, default=0.)
-    parser.add_argument('--gripper-speed-mm-s', type=float, default=5.)
+    parser.add_argument('--gripper-speed-mm-s', type=float,
+                        help=f'gripper command speed (default {TOGGLE_GRIPPER_SPEED_MM_S:g} for device toggle or 5 for baseline)')
     parser.add_argument('--gripper-accel-mm-s2', type=float, default=20.)
     parser.add_argument('--gripper-force-n', type=float, default=1.)
     parser.add_argument('--print-config', action='store_true', help='validate and print effective parameters without CAN/ADB or device changes')
@@ -1020,13 +1611,103 @@ def main():
     parser.add_argument('--hold-only',action='store_true',help='enable and hold the measured joint pose, then exit')
     parser.add_argument('--monitor-only', action='store_true', help='passive observation of inactive arm')
     parser.add_argument('--site-clear', action='store_true', help='operator confirmed intended motion/empty gripper clearance this run')
+    parser.add_argument('--follow-radius-mm', type=int, choices=range(5, 76), metavar='5..75',
+                        help='optional device TCP and modeled link travel from the session start')
     parser.add_argument('--log-directory', type=Path)
+    parser.add_argument('--capture-quest-frames', action='store_true')
+    parser.add_argument('--timing-audit', action='store_true')
+    parser.add_argument('--certified-adjacent-clearance', action='store_true',
+                        help='certify adjacent mesh clearance at device follow startup; otherwise check meshes directly')
+    parser.add_argument('--research-plan', type=Path, help='finite joint waypoint research round with a verified return')
+    parser.add_argument('--research-workspace-confirmation',type=Path,
+                        help='temporary operator confirmation from the supervised batch runner')
+    parser.add_argument('--research-recovery', action='store_true', help='internal approval flag for one-way HOLD recovery')
+    parser.add_argument('--preview-ik-iterations',type=int,choices=(1,2,3),help='IK iteration budget for device preview')
+    parser.add_argument('--preview-grip-min-hz',type=float,help='minimum grip filter cutoff for device preview')
+    parser.add_argument('--preview-collision-cache',action='store_true',help='reuse collision checks at identical joint positions in preview')
+    parser.add_argument('--preview-adjacent-clearance',action='store_true',
+                        help='preview certified clearance of adjacent joint meshes over the full joint range')
+    parser.add_argument('--preview-clearance-reuse',action='store_true',
+                        help='reuse HOLD mesh separation while its joint displacement bound fits')
+    parser.add_argument('--preview-feedback-lead-reserve',action='store_true',
+                        help='preview a 0.01 degree inward reserve in the planner feedback lead')
+    parser.add_argument('--preview-absolute-cadence',action='store_true',
+                        help='schedule preview ticks on an absolute monotonic clock')
+    parser.add_argument('--preview-audit-mode',choices=('line','buffered','queued'),
+                        help='profile event serialization and line, buffered, or queued writes in device preview')
+    parser.add_argument('--preview-task-ramp', action='store_true',
+                        help='compare a 25 percent task-space acceleration correction in device preview')
+    parser.add_argument('--preview-submit-offset-ms',type=float,default=0.,help='schedule preview proposals before fresh commit checks')
+    parser.add_argument('--preview-min-submit-ms',type=float,default=0.,help='minimum time between proposals in the same clutch press')
+    parser.add_argument('--right-submit-phase',action='store_true',help='opt in to the 10 ms right-arm submission phase')
     args = parser.parse_args()
     expected_hand = 'left' if args.channel == 'can1' else 'right'
     if args.hand and args.hand != expected_hand and not (args.return_origin or args.replay_test):
         parser.error(f'{args.channel} uses the {expected_hand} controller')
     args.hand = args.hand or expected_hand
     device = args.profile == 'device'
+    if args.certified_adjacent_clearance and (not device or args.research_plan or args.hold_only
+            or args.monitor_only or args.return_origin or args.replay_test or args.commission_up_mm
+            or args.commission_horizontal_mm or args.preview_adjacent_clearance):
+        parser.error('certified adjacent clearance requires ordinary device follow')
+    if not 0<=args.preview_submit_offset_ms<CONTROL_PERIOD_S*1000:
+        parser.error('preview submission offset must be within one control period')
+    if not 0<=args.preview_min_submit_ms<CONTROL_PERIOD_S*1000 or (args.preview_min_submit_ms and args.preview_submit_offset_ms):
+        parser.error('choose either a minimum preview submission interval or a fixed offset within one control period')
+    if (args.preview_ik_iterations is not None or args.preview_grip_min_hz is not None
+            or args.preview_collision_cache or args.preview_feedback_lead_reserve or args.preview_absolute_cadence
+            or args.preview_audit_mode or args.preview_adjacent_clearance or args.preview_task_ramp
+            or args.preview_clearance_reuse
+            or args.preview_submit_offset_ms or args.preview_min_submit_ms):
+        if not device or args.execute or args.research_plan or args.hold_only or args.monitor_only:
+            parser.error('preview tuning requires a live-input device preview')
+        if args.preview_grip_min_hz is not None and not 1<=args.preview_grip_min_hz<=GripFilter.MAX_HZ:
+            parser.error('preview grip cutoff outside filter range')
+    if args.right_submit_phase and (not device or args.channel!='can0' or args.research_plan
+            or args.hold_only or args.monitor_only or args.commission_up_mm or args.commission_horizontal_mm
+            or args.preview_submit_offset_ms or args.preview_min_submit_ms):
+        parser.error('right submission phase requires ordinary right-arm device follow without another timing option')
+    submit_offset_ms = RIGHT_SUBMIT_PHASE_MS if args.right_submit_phase else args.preview_submit_offset_ms
+    args.timing_audit |= args.right_submit_phase
+    research_plan = None
+    supervised_workspace_mm = 0
+    if args.research_workspace_confirmation and not (args.research_plan and args.execute and args.site_clear
+            and args.log_directory and os.environ.get('NERO_SESSION_LOCK_FD')):
+        parser.error('workspace confirmation requires supervised research execution')
+    if args.research_recovery and not (args.research_plan and args.execute and args.site_clear):
+        parser.error('recovery execution must be requested through the supervised batch runner')
+    if args.research_plan:
+        if (not device or args.gripper or args.monitor_only or args.hold_only or args.replay_test or
+                args.return_origin or args.enable_on_start or args.clutch!='button' or args.capture_quest_frames or
+                args.commission_up_mm or args.commission_horizontal_mm or args.posture_window_deg):
+            parser.error('research round requires standalone device-profile arm motion')
+        if args.execute and not args.resume_hold:
+            parser.error('research execution requires an owned HOLD record')
+        try:
+            from nero_research_round import confirmed_workspace, decode_plan, recovery_hold_path
+            research_plan = json.loads(args.research_plan.read_text())
+            research_limits,*_ = decode_plan(research_plan,args.channel)
+            if args.execute and research_plan.get('operation')=='recovery-preview':
+                raise ValueError('recovery preview is read-only')
+            if args.execute and research_plan.get('zero_motion_only'):
+                raise ValueError('research preview plan is read-only')
+            if args.execute and research_plan.get('requires_workspace_confirmation'):
+                if not args.research_workspace_confirmation:
+                    raise ValueError('proposed workspace requires confirmation from the supervised batch runner')
+                confirmation = json.loads(args.research_workspace_confirmation.read_text())
+                if not isinstance(confirmation,dict) or confirmation.get('output')!=str(args.log_directory.resolve().parent):
+                    raise ValueError('workspace confirmation belongs to a different batch output')
+                supervised_workspace_mm = confirmed_workspace(research_plan,args.research_plan,confirmation)
+            elif args.research_workspace_confirmation:
+                raise ValueError('temporary workspace confirmation requires an explicitly proposed workspace')
+            if args.execute and research_plan.get('operation')=='recovery':
+                if (not args.research_recovery or not os.environ.get('NERO_SESSION_LOCK_FD')
+                        or args.resume_hold.resolve()!=recovery_hold_path(research_plan)):
+                    raise ValueError('recovery execution requires the approved incident HOLD and batch lock')
+            elif args.research_recovery:
+                raise ValueError('recovery flag requires a recovery plan')
+        except (OSError,ValueError,KeyError,TypeError,MotionRejected) as error:
+            parser.error(str(error))
     if args.posture_window_deg and not device:parser.error('posture window requires device profile')
     if device and (args.return_origin or args.replay_test or args.clutch != 'button'):
         parser.error('device profile requires live button-clutched control')
@@ -1041,10 +1722,17 @@ def main():
         parser.error('hold-only requires live feedback')
     if args.monitor_only and args.execute:
         parser.error('monitor-only cannot execute')
+    ordinary_follow = device and not (field_mm or research_plan is not None or args.hold_only
+                                      or args.monitor_only or args.return_origin or args.replay_test)
+    limit_aware_rotation = ordinary_follow and args.rotation
+    toggle_gripper = ordinary_follow and args.gripper
+    follow_radius_mm = args.follow_radius_mm
+    if follow_radius_mm is not None and not ordinary_follow:
+        parser.error('--follow-radius-mm requires ordinary device follow')
     if device and args.execute and not args.site_clear and not args.print_config:
         parser.error('confirm current workspace clearance with --site-clear')
     if device:
-        args.controller_speed_percent = 100
+        args.controller_speed_percent = research_limits.controller_speed_percent if research_plan is not None else 100
         args.translation_gain = 1.0
 
     if args.keep_quest_awake and args.headset_mode == 'worn':
@@ -1055,8 +1743,11 @@ def main():
             joint_accel_deg_s2=args.joint_accel_deg_s2, controller_speed_percent=args.controller_speed_percent,
             translation_gain=args.translation_gain, input_timeout_ms=args.input_timeout_ms,
             headset_mode=args.headset_mode or ('desktop' if args.keep_quest_awake else 'worn'))
+        gripper_speed = args.gripper_speed_mm_s
+        if gripper_speed is None:
+            gripper_speed = TOGGLE_GRIPPER_SPEED_MM_S if toggle_gripper else 5.
         gripper_settings=GripperSettings(args.gripper,args.gripper_open_mm,args.gripper_closed_mm,
-            args.gripper_speed_mm_s,args.gripper_accel_mm_s2,args.gripper_force_n,args.gripper_max_width_mm)
+            gripper_speed,args.gripper_accel_mm_s2,args.gripper_force_n,args.gripper_max_width_mm,toggle=toggle_gripper)
         if (args.replay_test or args.return_origin) and (args.enable_on_start or args.clutch!='button'):
             raise ValueError('startup enable/continuous mode requires real Quest input')
         if args.gripper and (args.replay_test or args.return_origin):
@@ -1083,13 +1774,55 @@ def main():
         parser.error('--resume-hold requires --execute')
     effective = device_config(settings) if device else settings.as_dict()
     if device:effective['posture_window_deg']=args.posture_window_deg
+    if ordinary_follow:
+        effective['follow_workspace'] = dict(tcp_radius_mm=follow_radius_mm,
+                                             modeled_link_radius_mm=follow_radius_mm,
+                                             joint_excursion_deg=args.posture_window_deg or None,
+                                             hard_joint_reserve_deg=DEVICE_FOLLOW_LIMIT_RESERVE_DEG,
+                                             tcp_speed_cap_mm_s=None,
+                                             joint_speed_cap_deg_s=None)
+    if limit_aware_rotation:
+        effective['joint_limit_tracking'] = dict(
+            margin_deg=math.degrees(DeviceEnvelope.LIMIT_AVOIDANCE_MARGIN_RAD),
+            translation_ramp_mm_s=[1000.*DeviceEnvelope.LIMIT_TRANSLATION_START_M_S,
+                                   1000.*DeviceEnvelope.LIMIT_TRANSLATION_FULL_M_S],
+            minimum_rotation_weight=DEVICE_FOLLOW_LIMIT_ROTATION_SCALE,
+            posture_centering_gain=DEVICE_FOLLOW_LIMIT_CENTERING_GAIN)
+    if args.preview_ik_iterations is not None:
+        effective['ik_iterations'] = args.preview_ik_iterations
+    if args.preview_grip_min_hz is not None:
+        effective['grip_filter']['min_hz'] = args.preview_grip_min_hz
+    if args.preview_collision_cache:
+        effective['cache_identical_collision_checks'] = True
+    if args.certified_adjacent_clearance:
+        effective['certified_adjacent_clearance'] = True
+    if args.preview_adjacent_clearance:
+        effective['preview_adjacent_clearance'] = True
+    if args.preview_clearance_reuse:
+        effective['preview_clearance_reuse'] = True
+    if args.preview_feedback_lead_reserve:
+        effective['preview_feedback_lead_reserve_deg'] = PREVIEW_FEEDBACK_LEAD_RESERVE_DEG
+    if args.preview_absolute_cadence:
+        effective['preview_absolute_cadence'] = True
+    if args.preview_audit_mode:
+        effective['preview_audit_mode'] = args.preview_audit_mode
+    if args.preview_task_ramp:
+        effective['preview_task_ramp'] = dict(damping=.025, blend=.25)
+    if submit_offset_ms and not args.execute:
+        effective['preview_submit_offset_ms'] = submit_offset_ms
+    if args.right_submit_phase:
+        effective['right_submit_phase_ms'] = submit_offset_ms
+    if args.preview_min_submit_ms:
+        effective['preview_min_submit_ms'] = args.preview_min_submit_ms
     gripper_effective = gripper_settings.as_dict()
     feedback_margin = DEVICE_ENDPOINT_MARGIN_M if device else 0.
     open_margin = DEVICE_100MM_OPEN_MARGIN_M if device and gripper_settings.max_width_mm==100 else feedback_margin
     gripper_effective.update(feedback_min_mm=-feedback_margin*1000,
                              feedback_max_mm=gripper_settings.max_width_mm+open_margin*1000)
     if device:
-        gripper_effective.update(speed_mm_s=None,accel_mm_s2=None)
+        gripper_effective['accel_mm_s2']=None
+        if not toggle_gripper:
+            gripper_effective['speed_mm_s']=None
     if args.print_config:
         print(json.dumps({**effective, 'frame':'fixed_operator_to_base', 'rotation': args.rotation, 'gripper': gripper_effective, 'enable_on_start':args.enable_on_start, 'clutch':args.clutch, 'channel': args.channel, 'hand': args.hand,
             'mode': 'live' if args.execute else 'preview', 'duration_s': args.duration,
@@ -1098,7 +1831,9 @@ def main():
     if args.execute:
         try:
             site = json.loads((ROOT/'config/live_site.json').read_text())
-            require_site(site, args.channel, 5 if device else args.workspace_mm)
+            require_site(site, args.channel, research_limits.tcp_mm if research_plan is not None
+                         else (follow_radius_mm or 5) if device else args.workspace_mm,
+                         supervised_workspace_mm=supervised_workspace_mm)
             if args.gripper and not args.site_clear and args.channel not in site.get('gripper_clearance_confirmed_channels', []):
                 raise MotionRejected('该通道尚未确认夹爪内无物体/线缆、手已退出')
             if (args.replay_test or args.return_origin) and site.get('synthetic_test_authorized') is not True:
@@ -1131,7 +1866,15 @@ def main():
         parser.error('another protected controller owns this CAN channel')
     folder = args.log_directory or ROOT/'data'/('live_' + args.channel + '_' + datetime.now().strftime('%Y%m%d_%H%M%S') + '_' + str(os.getpid()))
     folder.mkdir()
-    log = (folder/'events.jsonl').open('w', buffering=1)
+    queued_preview = args.preview_audit_mode=='queued'
+    log = (folder/'events.jsonl').open('w', buffering=65536 if research_plan or args.preview_audit_mode in ('buffered','queued') else 1)
+    research_audit = None
+    if research_plan is not None or queued_preview:
+        from nero_research_round import ResearchAuditLog
+
+        research_audit = ResearchAuditLog(log)
+    audit_timings = [] if args.preview_audit_mode else None
+    raw_log = (folder/'quest_frames.jsonl').open('x', buffering=1) if args.capture_quest_frames else None
     extra_limits={GRIPPER_ID:.2} if args.gripper else {}
     receive_ids=REQUIRED_IDS+((GRIPPER_ID,) if args.gripper else ())
     log_lock = threading.RLock()
@@ -1162,11 +1905,34 @@ def main():
             manifest[key] = None
     if args.execute:
         manifest['site'] = json.loads((ROOT/'config/live_site.json').read_text())
+        if supervised_workspace_mm:
+            manifest['supervised_research_workspace_mm'] = supervised_workspace_mm
+        if args.research_workspace_confirmation:
+            manifest['research_workspace_confirmation'] = str(args.research_workspace_confirmation.resolve())
 
     def audit(event, **data):
         with log_lock:
-            log.write(json.dumps({'event': event, 'host_wall_time_ns': time.time_ns(),
-                                 'host_monotonic_ns': time.monotonic_ns(), **data}, allow_nan=False) + '\n')
+            wall_ns,stamp_ns = time.time_ns(),time.monotonic_ns()
+            sink = research_audit if research_audit is not None else log
+            sink.write(json.dumps({'event': event, 'host_wall_time_ns': wall_ns,
+                                 'host_monotonic_ns': stamp_ns, **data}, allow_nan=False) + '\n')
+        return stamp_ns
+
+    if audit_timings is not None:
+        def audit(event, **data):
+            entered_ns = time.monotonic_ns()
+            cpu_start_ns = time.thread_time_ns()
+            with log_lock:
+                wall_ns, stamp_ns = time.time_ns(),time.monotonic_ns()
+                line = json.dumps({'event': event, 'host_wall_time_ns': wall_ns,
+                                   'host_monotonic_ns': stamp_ns, **data}, allow_nan=False) + '\n'
+                encoded_ns = time.monotonic_ns()
+                sink = research_audit if research_audit is not None else log
+                sink.write(line)
+                written_ns = time.monotonic_ns()
+                audit_timings.append((event, data.get('sequence', data.get('quest_sequence')), threading.get_native_id(),
+                                      entered_ns, stamp_ns, encoded_ns, written_ns, time.thread_time_ns()-cpu_start_ns))
+            return stamp_ns
 
     arm = reader = effector = gripper_plan = model = None
     gripper_hold_width = None
@@ -1214,6 +1980,8 @@ def main():
 
     def before_scope(operation):
         reject_hardware_faults()
+        if research_audit is not None and operation=='target':
+            research_audit.check()
         if operation not in ('hold','gripper_hold') and (stopped() or exit_requested.is_set()):
             raise MotionRejected('session motion stopped')
         if wait_for_recording_xr and not xr_motion_ready.exists():
@@ -1228,11 +1996,18 @@ def main():
         from quest_world import WorldReader
         endpoint_file = Path(recording_endpoint_file) if recording_endpoint_file else None
         stream = WorldReader(endpoint, endpoint_file=endpoint_file, recover_transport=recover_transport)
+        stream.trace_delivery = args.timing_audit
         if args.log_directory:
             def record_packet(sequence, received, transforms, buttons):
                 audit('quest_input', sequence=sequence, received_ns=round(received*1e9),
                       buttons=buttons, transforms={k:v.tolist() for k,v in transforms.items()}, **stream.frame_context())
             stream.packet_sink=record_packet
+        if raw_log is not None:
+            def record_raw(sequence, received, frame, reader_received_ns):
+                row=dict(sequence=sequence, received_ns=round(received*1e9), frame=frame,
+                         reader_received_ns=reader_received_ns)
+                raw_log.write(json.dumps(row, separators=(',',':'), allow_nan=False)+'\n')
+            stream.raw_packet_sink=record_raw
         stream.run()
         return stream
 
@@ -1280,6 +2055,8 @@ def main():
 
     def hold(reason, force=True):
         nonlocal hold_q, last_hold_sent, gripper_hold_width
+        if force and toggle_gripper and gripper_plan is not None:
+            gripper_plan.reset(gripper_plan.last)
         # Retain firmware protection, without refreshing MOVE_J on a drive fault.
         if hardware_fault_latched.is_set() or driver_faults.faulted or (args.gripper and gripper_faults.faulted):
             audit('hold_frame_suppressed', reason=reason, cause='hardware fault; firmware protection retained')
@@ -1303,7 +2080,19 @@ def main():
                     audit('gripper_hold',reason=reason,width_m=gripper_hold_width)
 
     from functools import partial
-    envelope_type = partial(DeviceEnvelope,posture_window_deg=args.posture_window_deg) if device else Envelope
+    reserve_rad = math.radians(PREVIEW_FEEDBACK_LEAD_RESERVE_DEG) if args.preview_feedback_lead_reserve else 0.
+    follow_options = dict(posture_window_deg=args.posture_window_deg,feedback_lead_reserve_rad=reserve_rad)
+    if ordinary_follow:
+        follow_options['joint_limit_reserve_deg'] = DEVICE_FOLLOW_LIMIT_RESERVE_DEG
+        if follow_radius_mm is not None:
+            follow_options.update(workspace_radius_m=follow_radius_mm/1000.,
+                                  link_workspace_radius_m=follow_radius_mm/1000.)
+    if limit_aware_rotation:
+        follow_options.update(limit_rotation_scale=DEVICE_FOLLOW_LIMIT_ROTATION_SCALE,
+                              limit_centering_gain=DEVICE_FOLLOW_LIMIT_CENTERING_GAIN)
+    envelope_type = partial(DeviceEnvelope,**follow_options) if device else Envelope
+    if args.preview_task_ramp:
+        envelope_type = partial(TaskRampEnvelope,**follow_options,**effective['preview_task_ramp'])
 
     def check_before_enable():
         reject_hardware_faults()
@@ -1311,6 +2100,17 @@ def main():
             raise MotionRejected('fresh CAN feedback required before enable/HOLD')
         if (ROOT/'.state/stop_live').exists():raise MotionRejected('operator STOP before enable')
         if quit_event.is_set() or stopped():raise MotionRejected('session stopped before enable')
+
+    def wait_initial_feedback():
+        deadline = time.monotonic() + 3.
+        while True:
+            reject_hardware_faults()
+            state = feedback.snapshot()
+            if arm.has_comm_error() or time.monotonic() >= deadline:
+                raise MotionRejected('fresh complete initial CAN feedback missing: ' + state.reason)
+            if state.fresh:
+                return
+            time.sleep(.02)
 
     def capture_hold_pose(resume_record=None):
         observed_now=arm.get_joint_angles()
@@ -1351,7 +2151,7 @@ def main():
             resume_origin(record, args.channel, measured, max_joint_delta)
 
     def activate_resumed_hold(record):
-        nonlocal enabled_by_us, hold_q
+        nonlocal enabled_by_us, hold_q, envelope, origin
         hold_q = envelope.last.copy()
         if wait_for_recording_xr:
             check_before_enable()
@@ -1360,7 +2160,13 @@ def main():
             hold_q = capture_hold_pose(record)
             if not device:
                 envelope.check(hold_q)
-            envelope.last = hold_q.copy()
+            if ordinary_follow:
+                origin=hold_q.copy()
+                envelope=envelope_type(model,origin,max_joint_delta,max_tcp_delta,settings)
+                manifest['initial_joints_rad']=origin.tolist()
+                manifest['envelope_origin_joints_rad']=origin.tolist()
+            else:
+                envelope.last = hold_q.copy()
         with guard.scope('setup'):
             arm.set_speed_percent(settings.controller_speed_percent)
             arm.set_motion_mode('j')
@@ -1419,21 +2225,25 @@ def main():
         if args.gripper:
             effector=arm.init_effector(arm.OPTIONS.EFFECTOR.AGX_GRIPPER)
         time.sleep(.3)
-        if driver_faults.faulted:
-            reject_hardware_faults()
-        initial_deadline = time.monotonic() + 3.
-        while not feedback.snapshot().fresh:
-            if arm.has_comm_error() or time.monotonic() >= initial_deadline:
-                raise MotionRejected('fresh complete initial CAN feedback missing: ' + feedback.snapshot().reason)
-            time.sleep(.02)
-        reject_hardware_faults()
+        wait_initial_feedback()
+        certify_for_research = research_plan is not None and research_plan.get('certified_adjacent_clearance',False)
+        if args.certified_adjacent_clearance or args.preview_adjacent_clearance or certify_for_research:
+            model = Model()
+            certificate_started_ns = time.monotonic_ns()
+            certified = model.certify_adjacent_clearance()
+            manifest['adjacent_clearance_certificates'] = certified
+            manifest['adjacent_clearance_startup_ms'] = (time.monotonic_ns()-certificate_started_ns)/1e6
+            if not certified and (args.preview_adjacent_clearance or certify_for_research):
+                raise MotionRejected('no adjacent collision pair passed the clearance certificate')
+            wait_initial_feedback()
         observed = arm.get_joint_angles()
         if observed is None:
             raise MotionRejected('initial joint angles missing')
         if args.gripper:
             initial_width,_=gripper_sample()
             gripper_hold_width=gripper_hold_target(initial_width)
-            gripper_plan=GripperPlanner(gripper_settings,gripper_hold_width)
+            planner = ToggleGripperPlanner if toggle_gripper else GripperPlanner
+            gripper_plan=planner(gripper_settings,gripper_hold_width)
             manifest['initial_gripper_width_m']=initial_width
             manifest['initial_gripper_hold_target_m']=gripper_hold_width
             if initial_width != gripper_hold_width:
@@ -1448,9 +2258,12 @@ def main():
             resume_record = json.loads((args.resume_hold/'manifest.json').read_text())
             verify_resume_pose(resume_record, observed.msg)
         origin = vector7(observed.msg)
-        model = Model()
+        if model is None:
+            model = Model()
+        if args.preview_collision_cache:
+            model.collision_cache = OrderedDict()
         commission_origin=model.pose(origin).translation.copy()
-        if not (args.hold_only or args.monitor_only or args.return_origin or args.replay_test):
+        if not (args.hold_only or args.monitor_only or args.return_origin or args.replay_test or research_plan is not None):
             base_from_operator = load_site_rotation(args.channel)
             signs = translation_signs()
             manifest['translation_signs_right_up_back'] = signs.tolist()
@@ -1469,16 +2282,32 @@ def main():
             if args.commission_horizontal_mm:
                 model.linear_speed=min(model.linear_speed,.004)
                 model.joint_speed=np.minimum(model.joint_speed,.10)
-            manifest['control_settings']['waypoint_tcp_speed_m_s'] = model.linear_speed
-            manifest['control_settings']['waypoint_joint_speed_rad_s'] = model.joint_speed.tolist()
             manifest['control_settings']['waypoint_joint_acc_rad_s2'] = model.joint_acc.tolist()
             if args.gripper and not math.isclose(gripper_settings.max_width_mm / 1000, limits['gripper']['max_range_config']):
                 raise MotionRejected('configured gripper range disagrees with device')
+        if args.preview_clearance_reuse:
+            model.validate(origin,measured=True)
+            model.clearance_reuse = CollisionClearanceReuse(model)
+            model.clearance_reuse.seed_at(origin)
         if args.return_origin and resume_record is None:
             raise MotionRejected('return requires an already-enabled owned HOLD')
         boundary_origin = resume_origin(resume_record, args.channel, origin, max_joint_delta) if resume_record and not device else origin
         envelope = (ReturnEnvelope(model, boundary_origin, origin, max_joint_delta, max_tcp_delta, settings)
                     if args.return_origin else envelope_type(model, boundary_origin, max_joint_delta, max_tcp_delta, settings))
+        if args.preview_ik_iterations is not None:
+            envelope.IK_ITERATIONS = args.preview_ik_iterations
+        if device:
+            joint_speed,tcp_speed = envelope.step_speeds()
+            manifest['control_settings']['waypoint_tcp_speed_m_s'] = tcp_speed
+            manifest['control_settings']['waypoint_joint_speed_rad_s'] = joint_speed.tolist()
+        if ordinary_follow:
+            print(f'{args.channel} 按设备读回的速度规划，TCP 上限 {tcp_speed*1000:g} mm/s；'
+                  f'关节上限 {np.rad2deg(joint_speed).min():.0f}–{np.rad2deg(joint_speed).max():.0f}°/s。',flush=True)
+            print(f'{args.channel} 距关节硬限位保留 {DEVICE_FOLLOW_LIMIT_RESERVE_DEG:g}°。',flush=True)
+        if limit_aware_rotation:
+            print(f'{args.channel} 关节边界附近优先保留平移。',flush=True)
+        if follow_radius_mm is not None:
+            print(f'{args.channel} 软件工作区：TCP 和模型连杆点距本场起点 ≤{follow_radius_mm:g} mm。',flush=True)
         if not device:
             envelope.last = origin.copy()
             envelope.check(origin)
@@ -1495,10 +2324,20 @@ def main():
             # The earlier read-only wrapper is replaced, not bypassed globally.
             sender = comm.send.sender
             guard = CommandGuard(sender, audit, max_speed=settings.controller_speed_percent,
-                                 gripper_settings=gripper_settings,before_scope=before_scope)
+                                 gripper_settings=gripper_settings,before_scope=before_scope,
+                                 timing_audit=args.timing_audit or research_plan is not None)
             comm.send = guard
-            if resume_record and not wait_for_recording_xr:
+            if resume_record and not wait_for_recording_xr and research_plan is None:
                 activate_resumed_hold(resume_record)
+        checked_research_path = plan_target = None
+        if research_plan is not None:
+            from nero_research_round import preflight
+            checked_research_path = preflight(research_plan,args.channel,model,CONTROL_PERIOD_S)
+            closed = research_plan.get('closed_loop')
+            if closed is not None:
+                from nero_research_round import planning_speed_limits
+                plan_target = ResearchClutch(model,research_plan['start_q_rad'],closed,len(research_plan['q_rad']),
+                                             step_speed_limits=planning_speed_limits(research_plan,research_limits))
         # Geometry/library initialization can briefly delay the Python CAN
         # receive thread. Require fresh status again after initialization.
         ready_deadline = time.monotonic() + 5.
@@ -1515,6 +2354,70 @@ def main():
                 raise MotionRejected('feedback did not become fresh after model initialization')
             time.sleep(.02)
         audit('fresh_feedback_ready')
+        if research_plan is not None:
+            from nero_research_round import run_round
+            manifest['input_source'] = 'finite Quest-derived joint waypoint replay'
+            manifest['research_audit_mode'] = 'queued'
+            manifest['research_plan'] = str(args.research_plan.resolve())
+            manifest['research_closed_loop'] = plan_target is not None
+            manifest['research_forward_submit_offset_s'] = research_plan.get('forward_submit_offset_s',0.)
+            manifest['research_forward_min_submit_s'] = research_plan.get('forward_min_submit_s',0.)
+            manifest['research_enforce_submit_speed'] = research_plan.get('enforce_submit_speed',False)
+            manifest['research_bounded_planner'] = research_plan.get('bounded_planner',False)
+            manifest['research_reuse_waypoint_collision'] = research_plan.get('reuse_waypoint_collision',False)
+            if 'joint_excursion_stop_deg' in research_plan:
+                manifest['research_joint_excursion_stop_deg'] = research_plan['joint_excursion_stop_deg']
+            if args.execute and resume_record is None:
+                raise MotionRejected('research execution requires an already-enabled owned HOLD')
+
+            def read_research_joints():
+                research_audit.check()
+                reject_hardware_faults(require_normal=args.execute)
+                if stopped() or quit_event.is_set() or arm.has_comm_error():
+                    raise MotionRejected('research stopped or CAN transport error')
+                if args.execute and not all(arm.get_joints_enable_status_list()):
+                    raise MotionRejected('research arm disabled during experiment')
+                state = feedback.snapshot()
+                obs = arm.get_joint_angles()
+                if not state.fresh or obs is None:
+                    raise MotionRejected('research feedback unavailable: '+state.reason)
+                measured_s, age = feedback.sample_timing(JOINT_IDS[-1],obs.timestamp)
+                if not 0 <= age < SOFT_LIMITS[JOINT_IDS[-1]]:
+                    raise MotionRejected('research SDK joint cache is stale')
+                return vector7(obs.msg),round(measured_s*1e9)
+
+            def begin_research():
+                if args.execute:
+                    check_before_enable()
+                    latest,_ = read_research_joints()
+                    verify_resume_pose(resume_record,latest)
+                    envelope.last = envelope.hold_at(latest)
+                    activate_resumed_hold(resume_record)
+
+            def submit_research(target,deadline,corridor,checked,stages):
+                nonlocal hold_q
+                latest,_ = read_research_joints()
+                stages['latest_feedback_ns'] = time.monotonic_ns()
+                stages['feedback_geometry_rechecked'] = corridor.check_latest_feedback(
+                    latest,checked,target,2*CONTROL_PERIOD_S)
+                stages['latest_geometry_ready_ns'] = time.monotonic_ns()
+                if time.monotonic()>deadline or stopped() or quit_event.is_set():
+                    raise MotionRejected('research waypoint expired at MOVE_J commit')
+                submit_move_j(arm,guard,target,round(deadline*1e9),stages)
+                hold_q=target.copy()
+                manifest['actions_applied_to_robot']=True
+                return time.monotonic()
+
+            run_round(research_plan,args.channel,model,execute=args.execute,read=read_research_joints,
+                      commit=submit_research,begin=begin_research,audit=audit,
+                      stop=lambda:stopped() or quit_event.is_set(),period=CONTROL_PERIOD_S,
+                      plan_target=plan_target,checked=checked_research_path,wait=quit_event.wait)
+            recover = research_plan.get('operation') in ('recovery-preview','recovery')
+            manifest['research_return_verified']=bool(args.execute and not recover)
+            if recover:
+                manifest['recovery_goal_previewed']=not args.execute
+                manifest['recovery_verified']=args.execute
+            return 0
         if args.hold_only:
             if not args.execute:
                 check_before_enable()
@@ -1565,7 +2468,13 @@ def main():
                 print('Device profile: 1:1 TCP, bounded differential IK, ordinary MOVE_J at 100%.', flush=True)
             else:
                 print(f'TCP radius={args.workspace_mm}mm, joint offset={math.degrees(max_joint_delta):.1f}deg; speed caps={settings.tcp_speed_mm_s:g}mm/s, {settings.joint_speed_deg_s:.3g}deg/s; hand gain={settings.translation_gain:g}; headset={settings.headset_mode}', flush=True)
-            print((f'Continuous mode: fresh input follows without A/X; {stop} or Ctrl+C ends following.' if args.clutch=='none' else f'Release {button} once. Hold {button} to follow; release or {stop} to HOLD.')+f' Gripper={args.gripper}; index trigger closes.', flush=True)
+            print(f'Continuous mode: fresh input follows without A/X; {stop} or Ctrl+C ends following.'
+                  if args.clutch=='none' else f'Release {button} once. Hold {button} to follow; release or {stop} to HOLD.',
+                  flush=True)
+            if args.gripper:
+                mode = (f'index trigger toggles open/closed (target speed cap {gripper_settings.speed_mm_s:g} mm/s)'
+                        if toggle_gripper else 'index trigger closes proportionally')
+                print(f'{args.channel} gripper: {mode}.',flush=True)
             if base_from_operator is not None:
                 print('第一人称遥操：同帧手柄相对头显的位姿驱动同侧末端。',flush=True)
         clutch = FollowClutch()
@@ -1587,8 +2496,14 @@ def main():
         transport_timing = (0., False)
         target_block_reason = None
         previous_limited_joints = ()
+        previous_workspace_limited = False
         observed_boundary_reason = None
         previous_tick = time.monotonic()
+        last_preview_proposal_ns = None
+        submit_offset_ns = round(submit_offset_ms*1e6)
+        preview_spacing_ns = round(args.preview_min_submit_ms*1e6)
+        wait_event = 'arm_submit_wait' if args.execute else 'preview_submit_wait'
+        cancel_event = 'arm_submit_cancelled' if args.execute else 'preview_submit_cancelled'
         def pause_follow(reason, measured, *, interrupted=True):
             nonlocal was_pressed, hold_q, previous_tick, transport_paused
             if transport_paused:
@@ -1676,18 +2591,65 @@ def main():
             feedback.recovery_since = None
             if hold_q is not None:
                 envelope.last = hold_q.copy()
+            if toggle_gripper:
+                gripper_plan.reset(gripper_plan.last)
             hold('waiting for fresh CAN feedback', force=False)
             audit('CAN_feedback_paused', reason=reason)
             print(f'WAIT_CAN {args.channel}: {reason}; release {button} and press after recovery.',flush=True)
             previous_tick = time.monotonic()
 
+        def discard_device_waypoint(measured, latest, elapsed, outside_lead, *, workspace_boundary=False):
+            nonlocal hold_q, was_pressed, last_follow_sequence, previous_tick, last_preview_proposal_ns
+            if elapsed > INPUT_GAP_S:
+                if recover_transport:
+                    pause_for_input_timing('control cycle expired', measured)
+                else:
+                    pause_follow('control cycle interrupted', measured)
+                return
+            hold_q = envelope.hold_at(measured)
+            envelope.last = hold_q.copy()
+            envelope.velocity = np.zeros(7)
+            hold('discarded waypoint at software workspace' if workspace_boundary else 'discarded expired waypoint')
+            # Preserve the press, discard its accumulated displacement, and
+            # keep checking the same epoch.
+            new_hand = head_relative_grip(latest[0], hand_key)
+            device_reference.reanchor(new_hand, model.pose(hold_q))
+            grip_filter.reset(new_hand, latest[6])
+            last_preview_proposal_ns = None
+            was_pressed = True
+            last_follow_sequence = input_sequence
+            previous_tick = tick
+            audit('waypoint_blocked_by_workspace' if workspace_boundary else 'waypoint_expired',
+                  planning_cycle_s=elapsed, feedback_lead_exceeded=bool(outside_lead),
+                  quest_sequence=input_sequence, tick_ns=round(tick*1e9), planning_s=plan_s,
+                  anchor_sequence=anchor_sequence, measured_ns=feedback_ns, stages=stages)
+
         last_console = 0.
         started = previous_tick
         sample_stamp = None
+        planned_tick = None
+
+        def wait_for_control_tick():
+            nonlocal planned_tick
+            now = time.monotonic()
+            if not args.preview_absolute_cadence:
+                quit_event.wait(max(CONTROL_MIN_WAIT_S, CONTROL_PERIOD_S - (now - tick)))
+                return
+            planned_tick, rebased = next_control_tick(scheduled_tick, tick, now)
+            if rebased and args.timing_audit:
+                audit('control_cadence_rebased', tick_ns=round(tick*1e9), next_tick_ns=round(planned_tick*1e9))
+            quit_event.wait(max(0., planned_tick - time.monotonic()))
+
         watchdog = threading.Thread(target=watch, daemon=True)
         watchdog.start()
         while not quit_event.is_set() and (not args.duration or time.monotonic() - started < args.duration):
+            if queued_preview:
+                research_audit.check()
             tick = time.monotonic()
+            scheduled_tick, planned_tick = planned_tick, None
+            if args.timing_audit:
+                schedule = {} if scheduled_tick is None else {'scheduled_tick_ns': round(scheduled_tick*1e9)}
+                audit('control_tick', tick_ns=round(tick*1e9), **schedule)
             with lock:
                 last_progress = tick
                 observed = arm.get_joint_angles()
@@ -1719,7 +2681,8 @@ def main():
                 decision = feedback.poll()
                 clutch.apply_feedback(decision)
                 if decision.kind == 'fault':
-                    audit('CAN_feedback_latched', reason=decision.snapshot.reason, ages_s=decision.snapshot.ages_s)
+                    audit('CAN_feedback_latched', reason=decision.snapshot.reason, ages_s=decision.snapshot.ages_s,
+                          invalid_timestamps=decision.snapshot.invalid_timestamps)
                     raise MotionRejected('CAN feedback lost/invalid (>500ms or missing): ' + decision.snapshot.reason)
                 if not decision.allow_targets:
                     transport_paused = False
@@ -1740,7 +2703,7 @@ def main():
                         last_console = tick
                     audit('feedback_health', state=decision.kind, ages_s=decision.snapshot.ages_s)
                     previous_tick = tick
-                    quit_event.wait(max(.002, .02 - (time.monotonic() - tick)))
+                    wait_for_control_tick()
                     continue
                 if can_waiting:
                     can_waiting = False
@@ -1890,12 +2853,15 @@ def main():
                         raise MotionRejected('invalid Quest transform')
                     if not was_pressed:
                         anchor_sequence = input_sequence
+                        last_preview_proposal_ns = None
                         reference_hand = hand.copy()
                         if args.gripper:gripper_plan.reset(gripper_hold_target(grip_observed))
                         reference_tcp = model.pose(q)
                         if device:
                             device_reference = ClutchReference(hand, reference_tcp, fixed_basis, args.rotation, heading.translation_basis)
                             grip_filter = GripFilter(model.pin,hand,sample_stamp,settings.input_timeout_s)
+                            if args.preview_grip_min_hz is not None:
+                                grip_filter.MIN_HZ = args.preview_grip_min_hz
                         anchor_q = envelope.hold_at(q) if device else envelope.last.copy() if observed_boundary_reason else q.copy()
                         envelope.last, envelope.velocity = anchor_q, np.zeros(7)
                         envelope.tcp_velocity = np.zeros(3)
@@ -1908,7 +2874,7 @@ def main():
                             last_follow_sequence = input_sequence
                             previous_tick = tick
                             audit('quest_input_resumed', anchor_sequence=anchor_sequence)
-                            quit_event.wait(max(.002, CONTROL_PERIOD_S - (time.monotonic()-tick)))
+                            wait_for_control_tick()
                             continue
                         if args.execute and not enabled_by_us:
                             activate_current_hold()
@@ -1942,7 +2908,10 @@ def main():
                     last_before_step = envelope.last.copy()
                     velocity_before_step = envelope.velocity.copy()
                     tcp_velocity_before_step = envelope.tcp_velocity.copy()
-                    grip_state_before = (gripper_plan.last,gripper_plan.velocity) if args.gripper else None
+                    grip_state_before = ((gripper_plan.last,gripper_plan.velocity)
+                                         if args.gripper and not device else None)
+                    plan_cpu_steps = {} if args.preview_audit_mode else None
+                    planning_cpu_start = time.thread_time_ns() if args.timing_audit else None
                     planning_start = time.monotonic_ns()
                     if args.replay_test or args.return_origin:
                         desired = envelope.origin.copy() if args.return_origin else model.solve(target, envelope.last)
@@ -1950,11 +2919,21 @@ def main():
                         blocked = None
                     elif device:
                         try:
-                            command, blocked = envelope.plan(target, q, tick-previous_tick)
+                            command, blocked = envelope.plan(target, q, tick-previous_tick, cpu_timing=plan_cpu_steps)
                             if envelope.limited_joints != previous_limited_joints:
                                 previous_limited_joints = envelope.limited_joints
                                 audit('joint_limit_projection', joints=previous_limited_joints)
+                            if envelope.workspace_limited != previous_workspace_limited:
+                                previous_workspace_limited = envelope.workspace_limited
+                                audit('follow_workspace_limit',active=previous_workspace_limited)
+                                if previous_workspace_limited:
+                                    print(f'{args.channel} 软件工作区边界，停止向外位移，往回可继续跟随。',flush=True)
                         except FollowInterruption as error:
+                            if args.timing_audit:
+                                audit('waypoint_plan_interrupted', reason=str(error), quest_sequence=input_sequence,
+                                      anchor_sequence=anchor_sequence, measured_ns=feedback_ns, q_observed=q.tolist(),
+                                      q_previous=last_before_step.tolist(),
+                                      feedback_lead_excess_rad=envelope.feedback_lead_excess(last_before_step,q).tolist())
                             pause_follow(str(error), q)
                             continue
                     else:
@@ -1967,31 +2946,64 @@ def main():
                             envelope.tcp_velocity=np.zeros(3)
                             blocked='field test: final joint path leaves the checked TCP corridor'
                     plan_s = (time.monotonic_ns()-planning_start)*1e-9
+                    if args.timing_audit:
+                        audit('plan_completed', quest_sequence=input_sequence, tick_ns=round(tick*1e9),
+                              planning_start_ns=planning_start, planning_s=plan_s,
+                              planning_thread_cpu_ns=time.thread_time_ns()-planning_cpu_start,
+                              **({'planning_phase_cpu':plan_cpu_steps} if plan_cpu_steps is not None else {}),
+                              projected=blocked==DeviceEnvelope.PROJECTED)
                     if blocked != target_block_reason:
                         target_block_reason = blocked
                         audit('target_blocked' if blocked else 'target_reachable', reason=blocked)
                         if tick-last_limit_notice >= .5:
                             print((f'TARGET_LIMIT {args.channel}: {blocked}; input remains live.' if blocked else 'Target reachable; following continues.'), flush=True)
                             last_limit_notice = tick
-                    grip_trigger=trigger_value(buttons,args.hand) if args.gripper else None
+                    grip_trigger=trigger_value(buttons,args.hand) if args.gripper and not toggle_gripper else None
                     grip_command = None
-                    if args.gripper:
+                    if grip_trigger is not None:
                         if device:
                             grip_command = (gripper_settings.open_mm + grip_trigger *
                                             (gripper_settings.closed_mm-gripper_settings.open_mm))/1000
                         else:
                             grip_command = gripper_plan.step(grip_trigger,grip_observed,tick-previous_tick)
-                    # Expensive IK/collision work must not authorize a target
-                    # from feedback that aged while the work was running.
+                    # Check fresh feedback and input after both computation and
+                    # any deliberate wait. A button or tracking change wakes
+                    # the reader before the phase deadline.
+                    stages = {}
+                    submit_deadline_ns = round(tick*1e9)+submit_offset_ns if submit_offset_ns else 0
+                    if preview_spacing_ns and last_preview_proposal_ns is not None:
+                        submit_deadline_ns = last_preview_proposal_ns+preview_spacing_ns
+                        if args.timing_audit:
+                            stages['spacing_previous_ns'] = last_preview_proposal_ns
+                    waited_for_phase = submit_deadline_ns and time.monotonic_ns()<submit_deadline_ns
+                    if waited_for_phase:
+                        begin_ns = time.monotonic_ns()
+                        if args.timing_audit:
+                            audit(wait_event,quest_sequence=input_sequence,tick_ns=round(tick*1e9),
+                                  phase_start_ns=begin_ns,phase_deadline_ns=submit_deadline_ns)
+                        interrupted = reader.wait_for_hand_change(hand_key,hand_epoch,transport_timing,submit_deadline_ns/1e9)
+                        if args.timing_audit:
+                            stages.update(phase_start_ns=begin_ns,phase_ready_ns=time.monotonic_ns(),
+                                          phase_interrupted=interrupted)
+                    if args.timing_audit:
+                        stages['feedback_start_ns'] = time.monotonic_ns()
                     commit_feedback = feedback.poll()
                     clutch.apply_feedback(commit_feedback)
+                    if waited_for_phase and args.timing_audit and not commit_feedback.allow_targets:
+                        audit(cancel_event,quest_sequence=input_sequence,tick_ns=round(tick*1e9),
+                              reason=commit_feedback.snapshot.reason)
                     if commit_feedback.kind == 'fault':
+                        audit('CAN_feedback_latched',reason=commit_feedback.snapshot.reason,
+                              ages_s=commit_feedback.snapshot.ages_s,
+                              invalid_timestamps=commit_feedback.snapshot.invalid_timestamps,
+                              before_target_commit=True)
                         raise MotionRejected('CAN feedback lost during computation: ' + commit_feedback.snapshot.reason)
                     if not commit_feedback.allow_targets:
                         transport_paused = False
                         envelope.last, envelope.velocity = last_before_step, velocity_before_step
                         envelope.tcp_velocity=tcp_velocity_before_step
-                        if args.gripper:gripper_plan.last,gripper_plan.velocity=grip_state_before
+                        if grip_state_before is not None:
+                            gripper_plan.last,gripper_plan.velocity=grip_state_before
                         tracking.clear()
                         was_pressed = input_ready = False
                         ready_since = None
@@ -2007,11 +3019,22 @@ def main():
                         break
                     if fault_event.is_set():
                         raise MotionRejected('execution watchdog latched before target commit')
+                    if args.timing_audit:
+                        stages['input_recheck_start_ns'] = time.monotonic_ns()
                     if not (args.replay_test or args.return_origin):
                         if device:
                             latest = reader.hand_packet(hand_key,timed=True,transport=True)
-                            latest_poses, _, _, _, _, _, latest_sample_stamp, _ = latest
-                            if stop_if_input_changed(latest, received, q, 'during planning'):
+                            input_stage = 'during submission wait' if waited_for_phase else 'during planning'
+                            if stop_if_input_changed(latest, received, q, input_stage):
+                                if waited_for_phase and args.timing_audit:
+                                    audit(cancel_event,quest_sequence=input_sequence,tick_ns=round(tick*1e9),
+                                          reason='Quest input invalidated')
+                                continue
+                            if waited_for_phase and time.monotonic_ns()<submit_deadline_ns:
+                                pause_follow('Quest input changed during submission wait',q)
+                                if args.timing_audit:
+                                    audit(cancel_event,quest_sequence=input_sequence,tick_ns=round(tick*1e9),
+                                          reason='Quest wait invalidated before deadline')
                                 continue
                         else:
                             latest_poses, latest_buttons, _, _, current_generation = reader.packet()
@@ -2027,6 +3050,8 @@ def main():
                                 was_pressed = False
                                 previous_tick = tick
                                 continue
+                    if args.timing_audit:
+                        stages['geometry_recheck_start_ns'] = time.monotonic_ns()
                     current = arm.get_joint_angles()
                     if current is None or (not device and np.max(np.abs(vector7(current.msg) - last_before_step)) > .035):
                         raise MotionRejected('joint tracking error before target commit')
@@ -2035,7 +3060,7 @@ def main():
                         outside_lead = False
                         if not np.array_equal(current_q, q):
                             model.validate(current_q, measured=True)
-                            outside_lead = np.any(np.abs(command-current_q) > model.joint_speed*(2*CONTROL_PERIOD_S)+1e-10)
+                            outside_lead = envelope.outside_feedback_lead(command,current_q)
                             if outside_lead and field_check is None and time.monotonic()-tick < 2*CONTROL_PERIOD_S:
                                 shortened=envelope.fit_latest_feedback(last_before_step,command,current_q,tick-previous_tick)
                                 if shortened is not None:
@@ -2051,32 +3076,22 @@ def main():
                             if not outside_lead:
                                 try:
                                     envelope._path(current_q,command,measured=True)
+                                except WorkspaceBoundary:
+                                    discard_device_waypoint(current_q,latest,time.monotonic()-tick,False,
+                                                            workspace_boundary=True)
+                                    continue
                                 except MotionRejected:
                                     pause_follow('joint path from latest feedback blocked', current_q)
                                     continue
                         elapsed = time.monotonic()-tick
+                        if args.timing_audit:
+                            stages['expiration_check_ns'] = round((tick+elapsed)*1e9)
                         if elapsed > 2*CONTROL_PERIOD_S or outside_lead:
-                            if elapsed > INPUT_GAP_S:
-                                if recover_transport:
-                                    pause_for_input_timing('control cycle expired', current_q)
-                                else:
-                                    pause_follow('control cycle interrupted', current_q)
-                            else:
-                                hold_q = envelope.hold_at(current_q)
-                                envelope.last = hold_q.copy()
-                                envelope.velocity = np.zeros(7)
-                                hold('discarded expired waypoint')
-                                # Preserve the press, discard its accumulated
-                                # displacement, and keep checking the same epoch.
-                                new_hand=head_relative_grip(latest_poses,hand_key)
-                                device_reference.reanchor(new_hand,model.pose(hold_q))
-                                grip_filter.reset(new_hand,latest_sample_stamp)
-                                was_pressed = True
-                                last_follow_sequence = input_sequence
-                                previous_tick = tick
-                                audit('waypoint_expired', planning_cycle_s=elapsed, feedback_lead_exceeded=bool(outside_lead))
+                            discard_device_waypoint(current_q, latest, elapsed, outside_lead)
                             continue
                     reject_hardware_faults(require_normal=enabled_by_us)
+                    if args.timing_audit:
+                        stages['final_fault_check_ns'] = time.monotonic_ns()
                     if args.execute:
                         if device:
                             if not feedback.snapshot().fresh:
@@ -2089,9 +3104,29 @@ def main():
                             if stopped() or quit_event.is_set():
                                 break
                         send_start = time.monotonic_ns()
-                        with guard.scope('target', command):
-                            arm.move_j(command.tolist())
-                        sent_ns = time.monotonic_ns()
+                        send_deadline_ns = round((tick + 2*CONTROL_PERIOD_S)*1e9) if device else None
+                        try:
+                            sent_ns = submit_move_j(arm,guard,command,send_deadline_ns,
+                                                    stages if args.timing_audit else None)
+                        except TargetStartExpired as expiry:
+                            audit('arm_first_frame_cancelled', quest_sequence=input_sequence, anchor_sequence=anchor_sequence,
+                                  tick_ns=round(tick*1e9), first_frame_checked_ns=expiry.checked_ns,
+                                  deadline_ns=expiry.deadline_ns, stages=stages)
+                            if stopped() or quit_event.is_set():
+                                break
+                            reject_hardware_faults(require_normal=enabled_by_us)
+                            if fault_event.is_set():
+                                raise MotionRejected('execution watchdog latched during MOVE_J submission')
+                            observed_now = arm.get_joint_angles()
+                            if not feedback.snapshot().fresh or observed_now is None:
+                                pause_for_can('feedback aged before MOVE_J first frame')
+                                continue
+                            measured_now = model.validate(vector7(observed_now.msg),measured=True)
+                            latest = reader.hand_packet(hand_key,timed=True,transport=True)
+                            if stop_if_input_changed(latest,received,measured_now,'before MOVE_J first frame'):
+                                continue
+                            discard_device_waypoint(measured_now,latest,time.monotonic()-tick,False)
+                            continue
                         # Log the arm commit even if a later gripper commit fails.
                         audit('arm_command', sent_ns=sent_ns, q_target=command.tolist(),
                               tcp=model.pose(command).homogeneous.tolist(), ideal_tcp=ideal_tcp,
@@ -2101,13 +3136,15 @@ def main():
                               projected=blocked==DeviceEnvelope.PROJECTED,
                               blocked=None if blocked==DeviceEnvelope.PROJECTED else blocked,
                               loop_dt_s=tick-previous_tick, planning_s=plan_s, can_submit_s=(sent_ns-send_start)*1e-9,
-                              input_to_commit_s=sent_ns*1e-9-received)
+                              input_to_commit_s=sent_ns*1e-9-received, **({'stages': stages} if stages else {}))
                         hold_q = command.copy()
                         manifest['actions_applied_to_robot'] = True
-                        if args.gripper:
+                    if args.gripper:
+                        grip_seq,grip_buttons = input_sequence,buttons
+                        if args.execute:
                             reject_hardware_faults(require_normal=True)
                             try:
-                                gripper_sample()
+                                grip_observed,grip_ns = gripper_sample()
                             except StaleGripperFeedback as error:
                                 pause_for_can(str(error))
                                 continue
@@ -2119,20 +3156,25 @@ def main():
                                 _, grip_buttons, grip_seq, grip_time, _, _, _ = grip_packet
                                 if stop_if_input_changed(grip_packet, grip_time, current_q, 'before gripper commit'):
                                     continue
-                                grip_trigger = trigger_value(grip_buttons,args.hand)
-                                grip_command = (gripper_settings.open_mm + grip_trigger *
-                                                (gripper_settings.closed_mm-gripper_settings.open_mm))/1000
+                                if not toggle_gripper:
+                                    grip_trigger = trigger_value(grip_buttons,args.hand)
+                                    grip_command = (gripper_settings.open_mm + grip_trigger *
+                                                    (gripper_settings.closed_mm-gripper_settings.open_mm))/1000
+                        if toggle_gripper:
+                            grip_trigger = trigger_value(grip_buttons,args.hand)
+                            grip_command = gripper_plan.step(grip_trigger,gripper_hold_target(grip_observed),
+                                                             tick-previous_tick)
+                        if args.execute:
                             with guard.scope('gripper',width=grip_command):
                                 effector.move_gripper_m(grip_command,gripper_settings.force_n)
                             gripper_commands_sent=True
                             manifest['actions_applied_to_gripper']=True
-                    if args.gripper:
                         gripper_hold_width=grip_command
                         audit('gripper_target' if args.execute else 'proposed_gripper_target',
                               width_m=grip_command,width_observed_m=grip_observed,trigger=grip_trigger,
-                              force_N=gripper_settings.force_n,quest_sequence=grip_seq if args.execute and device else input_sequence,
-                              buttons=grip_buttons if args.execute and device else buttons)
-                    audit('target' if args.execute else 'proposed_target', q_observed=q.tolist(),
+                              force_N=gripper_settings.force_n,quest_sequence=grip_seq,buttons=grip_buttons,
+                              **({'target_width_m':gripper_plan.target} if toggle_gripper else {}))
+                    accepted_ns = audit('target' if args.execute else 'proposed_target', q_observed=q.tolist(),
                           q_target=command.tolist(), buttons=buttons, quest=transforms[hand_key].tolist(),control_hand=hand.tolist(),
                           anchor_sequence=anchor_sequence,quest_sequence=input_sequence,quest_sample_s=sample_stamp,ideal_tcp=ideal_tcp,
                           tcp=model.pose(command).homogeneous.tolist(),requested_tcp=requested_tcp,
@@ -2140,7 +3182,9 @@ def main():
                           blocked=None if blocked==DeviceEnvelope.PROJECTED else blocked,
                           CAN_feedback_ages_at_commit_s=commit_feedback.snapshot.ages_s,
                           loop_dt_s=tick-previous_tick, planning_s=plan_s,
-                          computation_duration_s=time.monotonic()-tick)
+                          computation_duration_s=time.monotonic()-tick, **({'stages': stages} if stages else {}))
+                    if preview_spacing_ns:
+                        last_preview_proposal_ns = accepted_ns
                     hold_q = command.copy()
                     last_follow_sequence = input_sequence
                     if device and not field_mm and (blocked or device_reference.projected):
@@ -2152,7 +3196,7 @@ def main():
                         envelope.last, envelope.velocity = hold_q.copy(), np.zeros(7)
                         envelope.tcp_velocity = np.zeros(3)
                         hold('button released/stop pressed')
-                        print('HOLD: position control remains enabled; no automatic disable.', flush=True)
+                        print(f'HOLD {args.channel}: position control remains enabled; no automatic disable.', flush=True)
                     elif enabled_by_us:
                         hold('holding', force=False)
                 was_pressed = bool(pressed)
@@ -2169,12 +3213,19 @@ def main():
                           + (' 关节边界 '+', '.join(envelope.limited_joints) if device and was_pressed and envelope.limited_joints else ''), flush=True)
                     if not input_ready and not (args.replay_test or args.return_origin or args.monitor_only):
                         stream = reader.get_stream_status(hand_key)
+                        head_problem = stream.get('head_tracking_problem')
                         if not stream['packet_sequence']:
                             reason = 'NO_POSE_PACKETS'
-                        elif not app_active:
-                            reason = 'XR_HIDDEN_OR_STALE'
                         elif not input_is_fresh(quest_age, True, settings.input_timeout_s):
                             reason = 'POSE_STALE'
+                        elif head_problem == 'emulated_position':
+                            reason = 'Quest 仅有方向追踪（3DoF），头显位置无效'
+                        elif head_problem == 'transport_ack':
+                            reason = 'Quest 连接确认已过期'
+                        elif not app_active:
+                            reason = 'XR_HIDDEN_OR_STALE'
+                        elif 'head' not in transforms:
+                            reason = '头显位置未追踪'
                         elif hand_key not in transforms:
                             reason = f'{args.hand} controller not tracked'
                         else:
@@ -2191,7 +3242,7 @@ def main():
                       CAN_feedback_ages_s=decision.snapshot.ages_s,
                       SDK_joint_age_s=joint_age, SDK_status_age_s=feedback.sample_timing(STATUS_ID,status.timestamp)[1],
                       gripper_width_m=grip_observed, gripper_measured_ns=grip_ns)
-            quit_event.wait(max(.002, .02 - (time.monotonic() - tick)))
+            wait_for_control_tick()
     except Exception as error:
         if parent_pid:
             if managed and not session_ended():
@@ -2200,7 +3251,7 @@ def main():
                 (folder.parent/'stop').touch()
         manifest['error'] = str(error)
         audit('fault', error=str(error))
-        print('FAULT / HOLD:', error, flush=True)
+        print(f'FAULT / HOLD {args.channel}:', error, flush=True)
     finally:
         quit_event.set()
         if 'exit_signal' in manifest:
@@ -2228,10 +3279,11 @@ def main():
                 except Exception as error:
                     audit('hold_failed', error=str(error))
             if hardware_fault_latched.is_set() or driver_faults.faulted or (args.gripper and gripper_faults.faulted):
-                print('Hardware fault: no further position frames; firmware protection retained. '
+                print(f'{args.channel} hardware fault: no further position frames; firmware protection retained. '
                       'Arm may remain ENABLED. Keep clear; do not clear/reset/disable to resume.', flush=True)
             else:
-                print('Controller left ENABLED at last HOLD target. Do not remove support or cut power to park.', flush=True)
+                print(f'{args.channel} controller left ENABLED at last HOLD target. '
+                      'Do not remove support or cut power to park.', flush=True)
         if managed and interlock_path.exists() and not session_ended() and not exit_requested.is_set():
             # Motion control and the watchdog have finished. Keep only the SDK
             # receiver and room stream alive until the operator ends the session.
@@ -2283,9 +3335,22 @@ def main():
         manifest['enabled_by_this_session'] = enabled_by_us
         if not args.execute and arm is not None:
             manifest['preview_frames_sent'] = list(passive_guard.sent)
+        if model is not None and model.clearance_reuse is not None:
+            manifest['clearance_reuse'] = model.clearance_reuse.statistics()
+        if research_audit is None:
+            log.close()
+        elif audit_error := research_audit.close():
+            manifest['research_audit_error'] = audit_error
+            if not manifest.get('error'):
+                manifest['error'] = f'research audit failed: {audit_error}'
         manifest['finished_utc'] = datetime.now(timezone.utc).isoformat()
         (folder/'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-        log.close()
+        if audit_timings is not None:
+            with (folder/'audit_timing.json').open('x') as profile:
+                json.dump({'columns': ('event','sequence','thread_id','entered_ns','stamp_ns','encoded_ns','written_ns',
+                                       'thread_cpu_ns'), 'events': audit_timings}, profile)
+        if raw_log is not None:
+            raw_log.close()
     return 1 if manifest.get('error') else 0
 
 

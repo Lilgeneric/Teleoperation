@@ -139,6 +139,97 @@ def test_wrapper_passes_all_parameters_and_prints_without_even_execute_touching_
     assert value['hardware_accessed'] is False and not marker.exists()
 
 
+@pytest.mark.parametrize(('options','radius','posture'),[
+    ([],None,None),
+    (['--follow-radius-mm','30','--posture-window-deg','25'],30,25),
+])
+@pytest.mark.parametrize('rotation',[False,True])
+def test_ordinary_device_follow_workspace_is_opt_in(isolated_wrappers,options,radius,posture,rotation):
+    script,marker=isolated_wrappers
+    command=[sys.executable,str(script.with_name('nero_safe_teleop.py')),
+             '--channel','can1','--profile','device','--execute','--site-clear','--print-config',*options]
+    if rotation:
+        command.append('--rotation')
+    result=subprocess.run(command,capture_output=True,text=True)
+    assert result.returncode==0,result.stderr
+    config=json.loads(result.stdout)
+    assert config['follow_workspace']==dict(tcp_radius_mm=radius,modeled_link_radius_mm=radius,
+                                           joint_excursion_deg=posture,hard_joint_reserve_deg=5.,
+                                           tcp_speed_cap_mm_s=None,joint_speed_cap_deg_s=None)
+    if rotation:
+        assert config['joint_limit_tracking']==dict(margin_deg=10.,translation_ramp_mm_s=[40.,160.],
+                                                   minimum_rotation_weight=.25,
+                                                   posture_centering_gain=12.)
+    else:
+        assert 'joint_limit_tracking' not in config
+    assert config['translation_gain']==1. and not marker.exists()
+
+
+@pytest.mark.parametrize(('channel','execute','allowed'),[
+    ('can0',False,True), ('can0',True,True), ('can1',True,False),
+])
+def test_right_submit_phase_worker_configuration(isolated_wrappers,channel,execute,allowed):
+    script,marker=isolated_wrappers
+    command=[sys.executable,str(script.with_name('nero_safe_teleop.py')),
+             '--channel',channel,'--profile','device','--right-submit-phase','--print-config']
+    if execute:
+        command.extend(('--execute','--site-clear'))
+    result=subprocess.run(command,capture_output=True,text=True)
+    assert not marker.exists()
+    if not allowed:
+        assert result.returncode==2 and 'right-arm device follow' in result.stderr
+        return
+    assert result.returncode==0,result.stderr
+    config=json.loads(result.stdout)
+    assert config['right_submit_phase_ms']==10.
+    assert config['mode']==('live' if execute else 'preview')
+    assert ('preview_submit_offset_ms' in config) is not execute
+    assert config['translation_gain']==1
+
+
+@pytest.mark.parametrize(('channel','execute','excluded'), [
+    ('can1',False,()), ('can0',True,()), ('can1',False,('--hold-only',)),
+    ('can0',False,('--monitor-only',)), ('can1',False,('--commission-up-mm','5')),
+    ('can0',False,('--preview-adjacent-clearance',)),
+])
+def test_certified_adjacent_clearance_is_opt_in_for_ordinary_device_follow(
+        isolated_wrappers, channel, execute, excluded):
+    script, marker = isolated_wrappers
+    command = [sys.executable, str(script.with_name('nero_safe_teleop.py')), '--channel', channel,
+               '--profile', 'device', '--print-config']
+    if execute:
+        command.extend(('--execute','--site-clear'))
+    baseline = subprocess.run(command, capture_output=True, text=True, check=True)
+    candidate = subprocess.run([*command,'--certified-adjacent-clearance',*excluded],
+                               capture_output=True, text=True)
+    assert not marker.exists()
+    if excluded:
+        assert candidate.returncode == 2 and 'requires ordinary device follow' in candidate.stderr
+        return
+    assert candidate.returncode == 0, candidate.stderr
+    assert json.loads(candidate.stdout) == dict(json.loads(baseline.stdout), certified_adjacent_clearance=True)
+
+
+@pytest.mark.parametrize(('option','key','value'), [
+    (('--preview-absolute-cadence',),'preview_absolute_cadence',True),
+    (('--preview-audit-mode','buffered'),'preview_audit_mode','buffered'),
+    (('--preview-audit-mode','queued'),'preview_audit_mode','queued'),
+    (('--preview-adjacent-clearance',),'preview_adjacent_clearance',True),
+    (('--preview-task-ramp',),'preview_task_ramp',dict(damping=.025,blend=.25)),
+    (('--preview-clearance-reuse',),'preview_clearance_reuse',True),
+])
+def test_timing_experiments_are_available_for_preview_only(isolated_wrappers,option,key,value):
+    script, marker = isolated_wrappers
+    command = [sys.executable, str(script.with_name('nero_safe_teleop.py')), '--channel', 'can1',
+               '--profile', 'device', *option, '--print-config']
+    preview = subprocess.run(command, capture_output=True, text=True)
+    assert preview.returncode == 0, preview.stderr
+    assert json.loads(preview.stdout)[key]==value
+    live = subprocess.run([*command, '--execute', '--site-clear'], capture_output=True, text=True)
+    assert live.returncode == 2 and 'live-input device preview' in live.stderr
+    assert not marker.exists()
+
+
 def test_invalid_wrapper_settings_fail_before_network_or_hardware(isolated_wrappers):
     script,marker=isolated_wrappers
     r=subprocess.run(['bash',str(script),'--tcp-speed-mm-s','nan'],capture_output=True,text=True)
@@ -197,4 +288,16 @@ def test_invalid_gripper_force_fails_before_any_device_access(isolated_wrappers)
     script,marker=isolated_wrappers
     r=subprocess.run(['bash',str(script),'--gripper','--gripper-force-n','2'],capture_output=True,text=True)
     assert r.returncode!=0 and 'gripper-force-n' in r.stderr
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize(('options','speed'),[([],1000.),(['--gripper-speed-mm-s','65'],65.)])
+def test_device_gripper_toggles_with_bounded_command_speed(isolated_wrappers,options,speed):
+    script,marker=isolated_wrappers
+    result=subprocess.run([sys.executable,str(script.with_name('nero_safe_teleop.py')),
+                           '--profile','device','--gripper','--print-config',*options],
+                          capture_output=True,text=True)
+    assert result.returncode==0,result.stderr
+    gripper=json.loads(result.stdout)['gripper']
+    assert gripper['toggle'] and gripper['speed_mm_s']==speed
     assert not marker.exists()

@@ -12,7 +12,7 @@ import pytest
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
-from nero_gripper import (GripperSettings,GripperPlanner,GripperFaultMonitor,GRIPPER_ID,
+from nero_gripper import (GripperSettings,GripperPlanner,ToggleGripperPlanner,GripperFaultMonitor,GRIPPER_ID,
                           trigger_value,checked_gripper_width)
 from nero_feedback import FeedbackGate,REQUIRED_IDS
 spec=importlib.util.spec_from_file_location('gripper_live',ROOT/'scripts/nero_safe_teleop.py')
@@ -52,8 +52,37 @@ def test_gripper_initial_clutch_hold_and_obstruction_feedback():
     with pytest.raises(ValueError,match='following error'):plan.step(0.,.040,.02)
 
 
+@pytest.mark.parametrize('speed',[100.,300.,600.,1000.])
+def test_toggle_gripper_alternates_on_new_presses_and_holds_after_release(speed):
+    plan=ToggleGripperPlanner(GripperSettings(enabled=True,open_mm=100.,max_width_mm=100.,
+                                             speed_mm_s=speed,toggle=True),.040)
+    # A trigger already held on clutch entry cannot change width.
+    assert plan.step(.9,.040,.020)==.040
+    plan.step(0.,.040,.020)
+    step=speed/1000*.020
+    assert plan.step(.8,.040,.020)==pytest.approx(.040+step)
+    for trigger,expected in ((.8,.1),(0.,.1),(.8,0.),(0.,0.)):
+        for _ in range(60):
+            before=plan.last
+            assert abs(plan.step(trigger,before,.020)-before)<=step+1e-10
+        assert plan.last==pytest.approx(expected)
+
+
+@pytest.mark.parametrize(('speed','lead'),[(100.,.004),(300.,.006),(600.,.012),(1000.,.020)])
+def test_toggle_gripper_holds_on_clutch_reset_and_limits_lead_when_blocked(speed,lead):
+    plan=ToggleGripperPlanner(GripperSettings(enabled=True,speed_mm_s=speed,toggle=True),.025)
+    plan.step(0.,.025,.02)
+    for _ in range(20):
+        plan.step(.8,.025,.02)
+    assert plan.last==pytest.approx(.025+lead)
+    plan.reset(.025)
+    assert plan.step(.8,.025,.02)==.025
+    assert plan.step(0.,.025,.02)==.025
+    assert plan.step(.8,.025,.02)==pytest.approx(.025-speed/1000*.020)
+
+
 @pytest.mark.parametrize('kwargs',[{'open_mm':71},{'closed_mm':70},{'force_n':2},{'speed_mm_s':0},
-                                  {'accel_mm_s2':float('nan')}])
+                                  {'toggle':True,'speed_mm_s':1001},{'accel_mm_s2':float('nan')}])
 def test_gripper_invalid_settings_fail_offline(kwargs):
     with pytest.raises(ValueError):GripperSettings(**kwargs)
 
