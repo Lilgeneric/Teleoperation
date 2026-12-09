@@ -364,6 +364,29 @@ def test_host_reopens_retained_page_once_after_continuous_invalid_positions():
     assert opened==['page','page']
 
 
+def test_loopback_quest_stream_preserves_clutch_edges_on_both_readers(tmp_path):
+    from quest_world_stream_ab import replay
+
+    pose = [1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.]
+    frames = []
+    for index,(left,right,tracked) in enumerate(((False,False,True),(True,True,True),
+                                                (False,True,True),(False,False,False))):
+        hands = {side:dict(matrix=pose,primary=pressed,secondary=False,trigger=.3,grip=.4)
+                 for side,pressed in (('left',left),('right',right))}
+        data = dict(space='local-floor',visible=tracked,head=pose if tracked else None,
+                    hands=hands if tracked else {},frame=100+index,device_ms=5010.+index*15.,
+                    room_id='a'*32,room_revision=0,generation=1)
+        frames.append(dict(sequence=60+index,received_ns=(index+1)*15_000_000,frame=data))
+    observed = replay(frames,False,tmp_path/'replayed')
+    for arm,stats in observed['arms'].items():
+        assert stats['frames']==4
+        rows = [json.loads(line) for line in (tmp_path/'replayed'/f'{arm}.jsonl').read_text().splitlines()]
+        assert [r['source_sequence'] for r in rows]==[60,61,62,63]
+        assert rows[2]['hand']['l']['last_hand_change']=='start_button_released'
+        assert rows[2]['hand']['r']['last_hand_change'] is None
+        assert rows[3]['hand']['r']['last_hand_change']=='head_pose_lost'
+
+
 def test_world_reader_can_stop_while_http_socket_is_being_opened(monkeypatch):
     reader = quest_world.WorldReader('80/offline_test')
     reader.running = True
