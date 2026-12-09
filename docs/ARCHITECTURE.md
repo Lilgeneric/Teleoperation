@@ -8,20 +8,41 @@
 
 如果只需要官方定义的基础遥操，可以选官方链路。本站的常用链路是为 Quest 浏览器输入、颈挂第一人称控制、按住才跟随、受限时平滑恢复和带反馈的三相机示教采集做的工作站实现。纯遥操可以单独运行。标定、运动约束和反馈检查参与送指令，采集、工作台和回看各有独立入口。
 
-### 官方链路
+### 官方原版与本机流程对照
+
+两条链路都由工作站向 NERO 发送 CAN 指令。实线表示控制或数据流，虚线表示反馈。官方侧以 AgileX `QuestArmTeleop@145b803` 的 NERO 双臂 launch 为准，本机侧对应 `quest_session.sh` 的日常 `device` 模式。 [官方双臂 launch](https://github.com/agilexrobotics/QuestArmTeleop/blob/145b80360cf2c5f2e63179086d0aab2cb563826c/src/oculus_reader/launch/teleop_double_nero.launch.py) · [本机会话入口](../scripts/quest_session.py)
 
 ```mermaid
-flowchart LR
-    APK[Quest 官方 APK] --> ADB[ADB logcat 与 oculus_reader]
-    ADB --> POSE[ROS 2 pub_pose]
-    POSE --> DELTA[pub_delta_pose 生成相对末端目标]
-    DELTA --> IK[arm_ik_pose_node 用 Pinocchio 和 CasADi 求解]
-    IK --> CTRL[ROS 2 控制话题与 agx_arm_ctrl]
-    CTRL --> CAN[本机 CAN] --> ARM[单臂或双臂 NERO]
-    URDF[NERO URDF 与 IK 配置] --> IK
+flowchart TB
+    subgraph O["AgileX 官方原版"]
+        direction TB
+        O1["Quest 官方 APK"] --> O2["ADB logcat → pub_pose"]
+        O2 --> O3["pub_delta_pose：A/X 启动，B/Y 停止"]
+        O3 --> O4["IPOPT：为目标 TCP 求一组关节角"]
+        O3 -->|扳机到夹爪目标| O5["ROS 控制话题 → agx_arm_ctrl"]
+        O4 --> O5
+        O5 --> O6["CAN → NERO"]
+        O6 -.->|反馈 TCP| O3
+        O6 -.->|关节反馈更新初值| O4
+    end
+
+    subgraph N["本机日常遥操与采集"]
+        direction TB
+        N1["Quest Browser：同帧头显和双手柄"] --> N2["ADB reverse → 常驻输入服务"]
+        N2 --> N3["头显相对映射：按住跟随，松开保持"]
+        N3 --> N4["有界差分 IK：每周期求下一小步"]
+        N4 --> N5["复核反馈、候选与路径"]
+        N5 --> N6["pyAgxArm / SocketCAN → NERO"]
+        N3 -->|扳机到本侧夹爪| N5
+        N6 -.->|编码器约束下一步| N4
+        N2 --> N7["工作台和示教采集"]
+        N6 -->|实际指令与反馈| N7
+        N8["三路 RGB"] --> N7
+        N7 --> N9["分条保存 → 同步回看"]
+    end
 ```
 
-官方源码在固定提交 `145b80360cf2c5f2e63179086d0aab2cb563826c` 已有 `teleop_single_nero.launch.py` 和 `teleop_double_nero.launch.py`。双臂 launch 使用 `can_left`、`can_right`，夹爪最大行程参数为 `0.07 m`。原版按 A/X 开始，按 B/Y 停止。IK 用 Pinocchio 建模，CasADi/IPOPT 求解含位置误差、姿态误差、正则和与上一解偏差的目标函数，并约束关节范围。以同一提交的 [官方 README](https://github.com/agilexrobotics/QuestArmTeleop/blob/145b80360cf2c5f2e63179086d0aab2cb563826c/README.md)、[双臂 launch](https://github.com/agilexrobotics/QuestArmTeleop/blob/145b80360cf2c5f2e63179086d0aab2cb563826c/src/oculus_reader/launch/teleop_double_nero.launch.py) 和 [IK 源码](https://github.com/agilexrobotics/QuestArmTeleop/blob/145b80360cf2c5f2e63179086d0aab2cb563826c/src/oculus_reader/scripts/arm_ik_pose_node.py) 为准。该版本 README 的双臂命令重复写成了单臂 launch，双臂应使用上面列出的双臂文件。
+官方双臂入口使用 `can_left`、`can_right`，两侧夹爪最大行程参数为 70 mm。相对目标由 `pub_delta_pose.py` 生成，IPOPT 在模型关节范围内优化位置、姿态及正则项，关节反馈可更新求解初值和平滑参考。该版本 README 的双臂示例重复写了单臂命令，实际双臂入口是 `teleop_double_nero.launch.py`。 [官方 README](https://github.com/agilexrobotics/QuestArmTeleop/blob/145b80360cf2c5f2e63179086d0aab2cb563826c/README.md) · [官方 IK](https://github.com/agilexrobotics/QuestArmTeleop/blob/145b80360cf2c5f2e63179086d0aab2cb563826c/src/oculus_reader/scripts/arm_ik_pose_node.py)
 
 ### 本站链路
 
@@ -75,6 +96,8 @@ Quest Browser 的 `local-floor` 提供同一房间参考系，`gripSpace` 提供
 `GripFilter` 用真实手柄采样间隔处理平移和 SO(3) 旋转，截止频率随速度在 6–22 Hz 之间变化。按键和扳机独立处理。松开键后保持，再按使用新的手柄和实测末端锚点。按住期间，本侧食指扳机操作本侧夹爪。目标夹爪开度为 0–100 mm，反馈校验允许端点的小幅编码器偏差，本站 100 mm 配置的允许反馈为 −0.100～100.500 mm。
 
 ### 3. 求下一小步并校验
+
+官方 IPOPT 和本机差分 IK 的完整公式、关节约束与流程图见 [NERO 逆运动学实现详解](IK_COMPARISON.md)。
 
 `DeviceEnvelope` 从上一条关节目标起步，以阻尼差分 IK 求有限的小步。控制循环名义 50 Hz。模型 Jacobian 把末端误差映射到关节更新，近奇异位形增大阻尼。零空间项偏向本场开始时的实测关节姿态。这样连续求解时会优先沿附近姿态运动，降低七轴冗余导致的整体翻转。目标步长同时受模型和设备关节范围、速度、加速度、以及相对实测关节的领先量约束。领先上限按两控制周期计算。下发前检查目标 FK、关节插值路径和已配置的单臂自碰撞对。模型覆盖这些碰撞对，桌面、线缆和双臂相互碰撞需要在现场核对。
 
@@ -148,7 +171,7 @@ flowchart TD
 
 ## 与官网 Git clone 的差异
 
-基线按 [repository-versions.json](../config/repository-versions.json) 对齐。项目根目录当前没有可用的 Git 索引，下面的上游差异可在各厂家子仓核对。本站应用脚本单独按实际调用关系维护。
+基线按 [repository-versions.json](../config/repository-versions.json) 对齐。父仓以源码快照收录厂商目录，原工作站内的厂家克隆也保留各自的 Git 历史。以下对照以 `main` 日常 `device` 模式为准。逐功能及逐文件的核对结果见 [main 与官方原版对照](UPSTREAM_COMPARISON.md)。
 
 | 子仓 | 本机基线与当前状态 |
 | --- | --- |
@@ -157,25 +180,34 @@ flowchart TD
 | `QuestArmTeleop/src/agx_arm_ros/` | `286633e0d2edb038ee3a1047d9feb7f614a1c076`，URDF 子模块指针由原 `680fa925…` 换为下列版本 |
 | `…/agx_arm_description/agx_arm_urdf/` | `f1d16e77dee9184cd26be2a4d07bffeb9666474c`，工作树干净 |
 
-### 厂家 ROS 2 路径上的本机适配
+### 日常遥操与采集新增功能
 
-| 修改 | 用途 |
-| --- | --- |
-| `oculus_reader.py` 与 `buttons_parser.py` | 提高 APK/logcat 解析容错，记录输入序号、单调时间和流恢复诊断，处理按键字段空白 |
-| `pub_pose.py` 与 `pub_delta_pose.py` | 发布前检查真实新鲜帧，提供 `/quest_buttons`，相对控制在按压上升沿保存双锚点并判断输入过期 |
-| `arm_ik_pose_node.py`、NERO YAML、安装清单 | TCP frame 变更后重建 Pinocchio Data，核对七轴名称，锁定模型中名为 `gripper` 的关节，安装新增工具 |
-| `teleop_nero_dryrun.launch.py`、`dryrun_feedback.py`、`dryrun_recorder.py`、`rgb_cameras.py` | 保留 ROS 预演与观测。其中 `rgb_cameras.py` 的采集 `Source` 也用于当前工作台和录制，仍是运行依赖 |
+| 功能 | 官方原版 | 出发点 | 本机如何实现 |
+| --- | --- | --- | --- |
+| WebXR 同帧输入与常驻服务 | APK 经 ADB logcat 提供手柄矩阵和按键。 | 同时知道头显与手的位置，让控制和采集使用同一帧输入。 | Quest Browser 在 `local-floor` 读取头显和左右 Touch 的 `gripSpace`，随帧发送按键、扳机、帧号和设备时间。主机核对刚体矩阵、帧龄和追踪状态，多个会话可复用同一个输入服务。 [Quest 页面](../scripts/quest_world.html) · [输入服务](../scripts/quest_world.py) |
+| USB、Wi-Fi 和重启恢复 | 提供 USB 与无线 ADB 的连接方式。 | 减少重启后手工查 IP、反复打开追踪页的步骤。 | 用登记序列号确认头显，经 USB 读取无线地址，校验无线端点，恢复 ADB 反向转发并检查浏览器前台状态。仍活跃的 WebXR 会话可复用，新会话由头显确认。 [无线连接](../scripts/connect_quest_wifi.py) · [页面恢复](../scripts/quest_world.py) |
+| 颈挂和系统窗口处理 | 安装 APK，通过系统电源设置维持显示。 | 颈挂和换站位时尽量维持输入，追踪暂停时保住已经开始的录制。 | 桌面模式尝试唤醒头显并维持接近状态，输入服务退出时恢复。按会话管理开发者边界设置，可选择沿用头显原设置。系统窗口暂停追踪时，运动等待，录像记录缺口。 [头显输入](../scripts/quest_world.py) · [边界设置](../scripts/quest_boundary.py) · [会话](../scripts/quest_session.py) |
+| 第一人称坐标与现场标定 | 固定的 Quest 到机械臂轴向转换。 | 人换位置或转身时，胸前前推仍应对应机器人前方。 | 从同一帧计算 `T_HG = inverse(T_WH) @ T_WG`，消除头显与双手共有的刚体移动。分别标定头显佩戴方向与两臂基座，平移符号和转腕换基独立配置。 [位姿计算](../scripts/quest_stance.py) · [头显标定](../scripts/quest_heading.py) · [基座标定](../scripts/quest_calibrate.py) |
+| 按住接手与双臂分工 | A/X 启动，B/Y 停止，原版释放启动键后仍可跟随。 | 松键即可停跟随，换手位后从实际位置接手。 | 左 X 对应左 `can1`，右 A 对应右 `can0`。按下时同时记录手柄位姿和实测 TCP，松开保持。提供 1:1 理想平移与可选转腕，位置和旋转按真实采样时间做自适应低通。 [会话绑定](../scripts/quest_session.py) · [控制器](../scripts/nero_safe_teleop.py) |
+| 短断流恢复 | 原版 APK 与 ROS 路线按节点使用输入。 | 区分主机收帧一时拥堵和真实丢踪，避免回来时突然追赶。 | 短时主机空窗先保持，核对源端帧时钟、序号、参考系、按键和积压后，以当前手柄和实测末端重设锚点。长断流、追踪重设或松键回到等待接手。 [输入连续性](../scripts/quest_world.py) · [控制器](../scripts/nero_safe_teleop.py) |
+| 有界差分 IK 与姿态连续性 | 用 IPOPT 在 URDF 关节范围内求整组关节角，加入历史平滑项。 | 减少连续遥操中的大幅变姿，实机跟不上时控制指令的领先量。 | 默认从上次关节目标出发，以名义 50 Hz 做有界局部求解。近奇异位形加阻尼，在冗余方向偏向本场实测起始姿态。将模型范围与设备读回范围取交集，约束单步速度、关节加速度和编码器领先量。 [运动规划](../scripts/nero_safe_teleop.py) · [限值读取](../scripts/nero_limits.py) |
+| 软件限位、回退与硬故障 | IK 优化受模型关节上下限约束。开启碰撞检查时，IK 节点在关节目标之后另发碰撞结果，NERO 配置默认关闭这项发布。 | 让到边界的轴可以向内退，同时拦截实测硬越界和驱动故障。 | 软件限位保留其他可达分量，局部锚点吸收裁掉的位移。下发前检查候选、配置的单臂自碰撞对、两条关节路径及最新反馈。驱动报警等硬故障锁定本场运动并保留观测。 [候选与路径](../scripts/nero_safe_teleop.py) · [反馈门控](../scripts/nero_feedback.py) · [双臂联锁](../scripts/quest_interlock.py) |
+| 夹爪控制与反馈 | 食指扳机生成比例夹爪目标，官方双臂参数为 70 mm。 | 让夹爪随同侧手柄操作，并适配本站 100 mm 行程。 | `main` 的 `device` 模式在按住跟随键时，将本侧食指扳机按比例映射到 0–100 mm。发送前核对夹爪模式、读回量程、反馈新鲜度及故障状态。测量端点容差用于反馈。 [夹爪模块](../scripts/nero_gripper.py) · [执行器](../scripts/nero_safe_teleop.py) |
+| 统一入口、预演与设备维护 | 通过 ROS launch 启动，使用 ROS 话题和 RViz 查看状态。 | 把日常操作和现场诊断集中在同一套入口。 | CLI 与工作台共用会话调度。每臂独立 worker，预演使用实测起点生成候选，实机模式经驱动预检与下发检查。提供保持、独立失能、只读驱动检查和条件受限的单关节清错。 [会话入口](../scripts/quest_session.py) · [驱动检查](../scripts/nero_drive_check.py) · [失能](../scripts/nero_disable.py) |
+| 三路 RGB 与采集工作台 | 官方双臂 launch 提供机器人话题和 RViz。 | 采集时同时看到相机、追踪、左右臂和夹爪状态。 | 三路相机按设备身份绑定，工作台和录制进程共享 RGB 帧及主机时间戳。工作台可预览、启动采集、查看帧率和反馈，并与 CLI 共用录制状态。 [相机配置](../config/cameras.json) · [相机共享](../scripts/quest_camera_feed.py) · [工作台](../scripts/quest_dashboard.py) |
+| 切条、重录与数据质量 | 固定提交的官方双臂 launch 未包含示教分条。 | 操作者可在原地继续录下一条，也能判断一条记录是否完整。 | CLI、工作台或 Quest 侧握把切条。重录保留原条并写替代关系。按主机单调时钟分别保存观测和实发命令，统计相机、手柄、编码器和命令的覆盖、缺口和有效动作。 [侧握把](../scripts/quest_record_buttons.py) · [分条与清单](../scripts/quest_episode.py) |
+| 对齐回看与误差指标 | 官方流程通过实时 ROS 话题和 RViz 观察机器人。 | 离线区分手柄请求、实际下发和伺服执行之间的误差。 | 同步回看三路 RGB、映射手柄、下发目标和实测 TCP。按有效按键段重采样，对速度和加速度求导并统计轨迹误差和相关峰延迟。 [离线回看](../scripts/quest_replay.py) · [指标](../scripts/quest_metrics.py) |
 
-### 厂家目录之外的本站应用
+### 保留的官方 ROS 2 路线
 
-| 新增能力 | 为什么增加 |
-| --- | --- |
-| WebXR 页面与常驻输入服务 | 同帧获得头显和双手的真实位姿，USB/Wi-Fi 重连与时钟、追踪连续性独立于机器人会话管理 |
-| 头显相对位姿、双臂现场标定、同侧绑定与按压接手 | 让操作者能换站位，从当前实测末端接手，并将两侧安装和转腕方向分别校准 |
-| NERO 差分 IK、设备读回限值与发送前检查 | 让连续运动优先留在附近关节姿态，限制指令领先量，并在目标超限时尝试保留可达运动分量 |
-| 驱动反馈、夹爪及双臂联锁 | 区分普通目标限位、追踪丢失和实际驱动报警，记录保持或锁定原因 |
-| 三路 RGB、分条、分流存储与回看 | 为示教采集保存可对齐的图像、输入、下发和实测反馈，定位掉帧及跟随误差 |
-| 统一入口和工作台 | 单臂与双臂共用同一启动、采集、切条和停止机制 |
+这条路继续使用官方 APK 和 IPOPT，由本机补丁改善兼容性并提供只读预演。与官方固定提交相比，厂家 `QuestArmTeleop` 目录直接改了 7 个原有文件，新增 4 个文件。新版厂家 URDF 是依赖更新。
+
+| 修改 | 出发点 | 本机如何实现 |
+| --- | --- | --- |
+| `oculus_reader.py`、`buttons_parser.py` | 让 APK/logcat 连接和解析更稳定，区分新帧与缓存。 | 过滤异常矩阵和按键字段，支持设备选择、序号及单调时间，增加断流重连、退出处理和流诊断。 |
+| `pub_pose.py`、`pub_delta_pose.py` | 等到真实输入和反馈再启动，便于记录按键。 | 跳过旧帧和重复帧，发布 `quest_buttons`，在启动键上升沿记录手柄与实测末端锚点。ROS 路线保留 A/X 启动、B/Y 停止语义。 |
+| `arm_ik_pose_node.py`、NERO YAML、`CMakeLists.txt` | 适配新版 URDF 和安装环境。 | 新建 TCP frame 后重新构造 Pinocchio Data，校验输出关节数，锁定模型中的 `gripper`，安装预演工具和 APK。优化目标和求解器沿用原版。 |
+| `teleop_nero_dryrun.launch.py`、`dryrun_feedback.py`、`dryrun_recorder.py`、`rgb_cameras.py` | 使用真实编码器和相机检查 ROS 输入到 IK 候选的链路。 | 在独立 ROS 话题中连接只读反馈、预演候选及观测记录。RGB `Source` 也被日常采集和工作台复用。 |
 
 `unitree-umi` 是本机参考项目中的设计来源。参考了 `src/unitree_umi/teleop/relative.py` 的固定锚点、`docs/COORDINATE_CONTRACT.md` 的坐标与追踪连续性、`src/unitree_umi/hardware/relative_runtime.py` 的反馈控制、`src/unitree_umi/dataset/collection.py` 的录制与回看。本站运行所需的 Quest 输入、NERO 模型、夹爪和 CAN 代码均来自本站及 AgileX 依赖，运行时无需安装或启动 `unitree-umi`。
 

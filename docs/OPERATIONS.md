@@ -140,6 +140,28 @@ cd /home/generic/projects/Teleoperation
 
 ## 记录位置和离线回看
 
+### 顺滑度实验备查
+
+以下试验命令对应顺滑度研究工作区。其中采样和节拍选项及研究脚本需要该版本的控制代码。
+
+顺滑度测试使用 [Quest × NERO 时间轴和实验说明](TELEOP_SMOOTHNESS.md)。`teleop --preview --rotation --capture-baseline` 可以在零运动条件下保存双手轨迹、控制器候选目标和 CAN 反馈。原始帧与各臂事件日志按主机单调时钟对齐。
+
+现有八条长程录制的空间与速度筛选、对照图和复现命令见 [原始动作的速度下界与离线逆解](TELEOP_SMOOTHNESS.md#原始动作的速度下界与离线逆解)。该筛选直接使用录制时的位姿和采样时间，保留 1:1 映射。
+
+整段关节拟合可以用 `quest_joint_retime.py --preview-variant matched-jerk` 生成只读计划，随后用 `quest_research_batch.py simulate` 和 `run` 查看 50 Hz 候选时序、实机起始编码器和往返几何检查。标记为只读的计划不能用 `--execute` 执行。 [整段回放参数与命令](TELEOP_SMOOTHNESS.md#长程关节路径和回放时钟)
+
+对已经完成整臂与对臂净空核验的完整路径，可用 `quest_research_batch.py prepare-qualified` 生成独立批次。批次绑定静止臂的编码器参考姿态，以及相对起始 HOLD 的整臂扫掠停止阈值。每轮检查下发候选和新鲜编码器的网格位置，触发阈值后停止该批次并按故障保持。旧批次可用于读日志或离线复现。先对新版批次运行零运动预演，随后按确认的现场范围执行并逐轮验证回位。 [全程批次实测与新版复现命令](TELEOP_SMOOTHNESS.md#l3l4-首次全程真机往返)
+
+普通 device 遥操可用 `--right-submit-phase` 显式开启右臂 10 ms 提交相位。先用下面的命令核对追踪和松键保持，再在核对实际往返净空、空夹爪及急停可达后，以 `--site-clear` 取代 `--preview` 进入现场遥操。默认节拍为 0 ms，左臂沿用现有节拍。右 A、左 X 和 1:1 映射继续适用。现场实机遥操使用新节拍的响应仍待复测。 [相位数据与复现命令](TELEOP_SMOOTHNESS.md#原速混合动作验证)
+
+```bash
+./scripts/quest_session.sh teleop --arms can0 --preview --rotation --right-submit-phase
+```
+
+零运动参数扫查还可用 `--right-preview-submit-ms` 调整相位，或用 `--right-preview-min-submit-ms` 比较同次接手内的最小候选间隔。 [预演和源帧回放](TELEOP_SMOOTHNESS.md#实时输入提交相位预演)
+
+### 常规记录与回看
+
 终端会打印会话 `SESSION` 和本条 `EPISODE`。每条保存在 `data/quest_*/episode_*` 下。已有播放器可直接打开。要验证一个新条目是否包含有效示教，查看 `manifest.json` 的 `streams_overlap`、`common_s`、`reachable_commands_in_overlap` 和 `motion_inhibited`，再检查回看里的三路画面、指令与实测反馈。
 
 ```bash

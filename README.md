@@ -6,6 +6,7 @@
 | --- | --- |
 | 开机、无线重连、开始采集、回看 | [本机操作手册](docs/OPERATIONS.md) |
 | 理解代码、算法和官方方案的区别 | [架构与算法说明](docs/ARCHITECTURE.md) |
+| 逐项核对 main 相对官方原版的改动 | [按功能对照与流程图](docs/UPSTREAM_COMPARISON.md) |
 | 查看旧参数、调试过程和早期操作记录 | [历史资料索引](docs/archive/README.md) |
 | 核对已录制的实机验收 | [双臂验收报告](reports/QUEST_ACCEPTANCE_20261202.md) · [样本 manifest](data/quest_20261202_094815_9ieh9bek/episode_0001/manifest.json) |
 
