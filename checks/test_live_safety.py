@@ -54,7 +54,26 @@ def test_exact_target_enforced_and_context_revoked():
     assert len(sent) == 1
 
 
-def test_actual_sdk_encoding_is_accepted_only_in_virtual_backend():
+def test_command_guard_timestamps_successful_frame_send(monkeypatch):
+    stamps = iter([1_000, 4_000])
+    monkeypatch.setattr(live.time, 'monotonic_ns', lambda: next(stamps))
+    events = []
+    guard = live.CommandGuard(lambda *a, **k: events.append('sender'),
+                              lambda tag, **row: events.append((tag,row)), timing_audit=True)
+    with guard.scope('target', [0.] * 7):
+        guard(frame(0x155, '0000000000000000'))
+    sender, audit = events
+    assert sender=='sender'
+    assert audit==('sent_frame', dict(operation='target', id='0x155', data='0000000000000000',
+                                     send_start_ns=1_000, send_return_ns=4_000))
+
+
+@pytest.mark.parametrize('q', [
+    [.01, .02, -.03, .04, .05, -.06, .07],
+    [-0.6661659955474557, 1.4876052079985869, 1.869841040831605,
+     1.9233441090514913, -0.0492182849062401, 0.3001268181729449, 0.542020725853099],
+], ids=['ordinary','recorded-half-millidegree'])
+def test_actual_sdk_encoding_is_accepted_only_in_virtual_backend(q):
     from pyAgxArm import AgxArmFactory, ArmModel, NeroFW, create_agx_arm_config
     arm = AgxArmFactory.create_arm(create_agx_arm_config(
         robot=ArmModel.NERO, firmeware_version=NeroFW.V121,
@@ -63,7 +82,6 @@ def test_actual_sdk_encoding_is_accepted_only_in_virtual_backend():
     sent = []
     guard = live.CommandGuard(lambda f, **k: sent.append(f), lambda *a, **k: None)
     arm.get_context().get_comm().send = guard
-    q = [.01, .02, -.03, .04, .05, -.06, .07]
     try:
         with guard.scope('setup'):
             arm.set_speed_percent(3)
@@ -75,6 +93,55 @@ def test_actual_sdk_encoding_is_accepted_only_in_virtual_backend():
                 arm.disable(timeout=0)
     finally:
         arm.disconnect()
+
+
+def test_move_j_deadline_cancels_before_first_frame_only(monkeypatch):
+    from pyAgxArm import AgxArmFactory, ArmModel, NeroFW, create_agx_arm_config
+
+    arm = AgxArmFactory.create_arm(create_agx_arm_config(
+        robot=ArmModel.NERO, firmeware_version=NeroFW.V121,
+        interface='virtual', channel='protected_sdk_first_frame_deadline_test'))
+    arm.connect(start_read_thread=False)
+    arm.set_auto_set_motion_mode_enabled(False)
+    now, sent, frame_audit = [41_000_000], [], []
+    monkeypatch.setattr(live.time, 'monotonic_ns', lambda: now[0])
+
+    def send(frame, **_):
+        sent.append(frame.arbitration_id)
+        now[0] += 40_000_001
+
+    guard = live.CommandGuard(send, lambda tag, **row: frame_audit.append((tag,row)))
+    arm.get_context().get_comm().send = guard
+    q = np.array([.01, .02, -.03, .04, .05, -.06, .07])
+    try:
+        stages = {}
+        with pytest.raises(live.TargetStartExpired) as error:
+            live.submit_move_j(arm,guard,q,40_000_000,stages)
+        assert error.value.checked_ns == stages['first_frame_deadline_check_ns'] == 41_000_000
+        assert not sent and not frame_audit
+        assert guard.operation is None
+        assert guard.first_send_deadline_ns is None
+
+        # A frame has entered the sender. A later frame must not be dropped,
+        # even when the burst completes past the same cutoff.
+        now[0] = 40_000_000
+        completed = live.submit_move_j(arm,guard,q,40_000_000)
+        assert completed > 40_000_000
+        assert sent == [0x155, 0x156, 0x157, 0x170]
+        assert len(frame_audit) == len(sent)
+    finally:
+        arm.disconnect()
+
+
+def test_preview_cadence_keeps_phase_and_does_not_catch_up_after_overrun():
+    first, rebased = live.next_control_tick(None, 2., 2.003)
+    assert first == pytest.approx(2.020) and not rebased
+    second, rebased = live.next_control_tick(first, 2.0204, 2.024)
+    assert second == pytest.approx(2.040) and not rebased
+    after_late_wake, rebased = live.next_control_tick(second, 2.043, 2.046)
+    assert after_late_wake == pytest.approx(2.063) and rebased
+    after_overrun, rebased = live.next_control_tick(second, 2.040, 2.065)
+    assert after_overrun == pytest.approx(2.067) and rebased
 
 
 @pytest.fixture(scope='module')
@@ -142,6 +209,18 @@ def test_site_requires_non_hand_support_and_hands_outside():
     with pytest.raises(live.MotionRejected):
         live.require_site(ready, 'can0')
     live.require_site(ready, 'can1')
+
+
+def test_supervised_workspace_preserves_other_site_checks():
+    ready = dict(base_fixed=True,independent_power_stop_reachable=True,non_hand_support_ready=True,
+                 hands_outside_workspace=True,allowed_identification_channels=['can0'],
+                 workspace_clearance_mm={'can0':100})
+    with pytest.raises(live.MotionRejected):
+        live.require_site(ready,'can0',175)
+    live.require_site(ready,'can0',175,supervised_workspace_mm=175)
+    assert ready['workspace_clearance_mm']['can0']==100
+    with pytest.raises(live.MotionRejected):
+        live.require_site(dict(ready,hands_outside_workspace=False),'can0',175,supervised_workspace_mm=175)
 
 
 def test_larger_valid_ik_goal_is_saturated_before_sending(model_and_starts):

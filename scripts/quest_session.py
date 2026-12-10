@@ -18,6 +18,7 @@ import tempfile
 from threading import Event
 import time
 
+from nero_faults import motion_inhibit_reason
 from quest_episode import CHANNELS, document, finalize
 from quest_interlock import latch_interlock,read_interlock
 
@@ -122,14 +123,36 @@ def wireless_transport(motion_fd,ip=None,*,allow_usb=False,stopping=None):
 
 
 def request_action(action,*,from_dashboard=False):
+    name,_,session_token=action.partition('@')
+    if name=='stop':
+        active=active_session()
+        if active.get('phase')=='finalizing' and (not session_token or session_token==active.get('run_id')):
+            return '正在结束会话并保存，请等启动终端退出。'
     with tempfile.TemporaryDirectory(dir=STATE) as tmp, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
         client.bind(str(Path(tmp)/('web' if from_dashboard else 'reply')))
         client.settimeout(3)
-        client.sendto(action.encode(), str(CONTROL))
-        reply = client.recv(1024).decode()
+        try:
+            client.sendto(action.encode(), str(CONTROL))
+            reply = client.recv(1024).decode()
+        except (FileNotFoundError, ConnectionRefusedError, TimeoutError) as error:
+            active=active_session()
+            if name=='stop' and not session_token:
+                if not active:
+                    return '当前没有运行中的 Quest 会话。'
+                if active.get('phase')=='finalizing':
+                    return '正在结束会话并保存，请等启动终端退出。'
+            raise RuntimeError('Quest 会话没有回应。请在启动它的终端检查任务状态并结束会话。') from error
         if reply.startswith('error'):
             raise RuntimeError(reply)
         return reply
+
+
+def active_session():
+    try:
+        record=json.loads((STATE/'quest_active.json').read_text())
+    except (OSError, ValueError):
+        return {}
+    return record if isinstance(record,dict) else {}
 
 
 def send(action):
@@ -175,6 +198,17 @@ def drive_problems(channels, show=False):
         return {c:error for c,error in zip(channels,results) if error}
 
 
+def report_site_motion_inhibits(channels):
+    config=json.loads((ROOT/'config/live_site.json').read_text())
+    inhibited=False
+    for channel in channels:
+        reason=motion_inhibit_reason(config,channel)
+        if reason:
+            print(f'{channel}  现场运动已暂停。{reason}',flush=True)
+            inhibited=True
+    return inhibited
+
+
 def report_drive_recovery(problems):
     targets=[(channel,problem.recovery_joint) for channel,problem in problems.items()
              if problem.recovery_joint is not None]
@@ -184,7 +218,7 @@ def report_drive_recovery(problems):
     print('确认故障臂及夹爪已失能、解除接触、线缆无拉紧、机械臂稳固承托且人员退出后，单次执行：',flush=True)
     for channel,joint in targets:
         print(f'  ./scripts/quest_session.sh clear-collision --arm {channel} --joint {joint} --supported',flush=True)
-    print('执行 ./scripts/quest_session.sh drives 回读。所选通道均正常后，再重新启动。',flush=True)
+    print('执行 ./scripts/quest_session.sh drives 回读驱动和现场运动暂停状态。',flush=True)
 
 
 def wait_for_xr(endpoint,sock,stopping,duration,need_hands=False,boundary_ready=None,
@@ -234,7 +268,7 @@ def wait_for_xr(endpoint,sock,stopping,duration,need_hands=False,boundary_ready=
             request('present')
             next_present=now+8
         boundary_detail=(boundary_ready.failure or boundary_ready.detail) if pending_boundary else None
-        status_key=(state,health.get('link_error'),boundary_detail)
+        status_key=(state,health.get('head_tracking_problem'),health.get('link_error'),boundary_detail)
         if status_key!=last_state or now-last_notice>=8:
             missing_hands=state=='tracking' and need_hands and set(health.get('hands',()))!={'left','right'}
             tip='，请松键并将两个手柄放入头显视野。' if missing_hands and not health.get('link_error') else ''
@@ -314,6 +348,7 @@ def run(args):
         raise RuntimeError('operator stop flag is set')
     selected = list(CHANNELS) if args.arms == 'both' else [args.arms]
     record = args.action == 'record'
+    capture_baseline = getattr(args, 'capture_baseline', False)
     env = dict(os.environ)
     outputs = []
     coverage_ok = True
@@ -323,11 +358,23 @@ def run(args):
         nonlocal stop
         stop = True
 
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    # Ctrl+Z must finish the same HOLD/save sequence as Ctrl+C. Suspending
+    # only this process leaves the independently launched workers and lock alive.
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGTSTP):
         signal.signal(sig, signal_stop)
     with ExitStack() as scope:
         lock = scope.enter_context((STATE/'single_arm_executor.motion.lock').open('a'))
-        fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            active=active_session()
+            if active.get('phase')=='finalizing':
+                message='上一次 Quest 会话正在保存，请等启动终端退出后再运行。'
+            elif active:
+                message='已有 Quest 会话。先运行 ./scripts/quest_session.sh stop，等启动终端退出。'
+            else:
+                message='机械臂控制已由其他程序占用。请先结束该程序后再启动。'
+            raise RuntimeError(message) from error
         # Children share this open-file description and each take their own channel lock.
         env['NERO_SESSION_LOCK_FD'] = str(lock.fileno())
         env['NERO_SESSION_PARENT'] = str(os.getpid())
@@ -344,11 +391,9 @@ def run(args):
             document(active_file,active)
         phase('waiting_xr' if args.action=='teleop' else 'starting')
         scope.callback(active_file.unlink, missing_ok=True)
-        dashboard_port=None
-        if getattr(args,'dashboard',False):
-            from quest_dashboard import ensure_dashboard
-            dashboard_port=ensure_dashboard(open_browser='QUEST_DASHBOARD_PORT' not in env,stopping=lambda:stop)
-            if stop:return 0
+        if not args.preview and report_site_motion_inhibits(selected):
+            print('本次未启动运动会话。仅需观测时请重新运行并加 --preview。',flush=True)
+            return 3
         problems={} if args.preview else drive_problems(selected)
         def report_problems():
             print('运动启动预检未通过。'+'；'.join(f'{c} {problem.reason}' for c,problem in problems.items())+
@@ -356,7 +401,13 @@ def run(args):
             report_drive_recovery(problems)
         if problems:
             report_problems()
-            if args.action=='enable':return 3
+            print('本次未启动运动会话。仅需观测时请重新运行并加 --preview。',flush=True)
+            return 3
+        dashboard_port=None
+        if getattr(args,'dashboard',False):
+            from quest_dashboard import ensure_dashboard
+            dashboard_port=ensure_dashboard(open_browser='QUEST_DASHBOARD_PORT' not in env,stopping=lambda:stop)
+        if stop:return 0
         xr_setup=None
         if record:
             from quest_record_buttons import EpisodeButtons
@@ -386,13 +437,16 @@ def run(args):
                     return scope.enter_context(QuestBoundary(env).session())
             wifi_ip = env.get('QUEST_IP')
             prepare_tracking=(lambda: prepare_wireless_tracking(wifi_ip)) if wifi_ip else None
-            if not problems and not wait_for_xr(endpoint,sock,lambda:stop,args.duration,need_hands=not args.preview,
+            if not problems and not wait_for_xr(endpoint,sock,lambda:stop,args.duration,need_hands=capture_baseline or not args.preview,
                                                 start_boundary=start_boundary,prepare_tracking=prepare_tracking,run_id=run_id):
                 return 0
         if stop:
             return 0
         session = Path(tempfile.mkdtemp(prefix=datetime.now().strftime('quest_%Y%m%d_%H%M%S_'), dir=ROOT/'data'))
         print('SESSION',session, flush=True)
+        if capture_baseline:
+            document(session/'smoothness_capture.json',dict(schema=1, preview=args.preview, selected=selected,
+                     quest_frames=str(Path(selected[0])/'quest_frames.jsonl'), created_ns=time.monotonic_ns()))
         phase('starting',session=session.name)
         configs = json.loads((ROOT/'config/cameras.json').read_text())
         sources = {}
@@ -481,6 +535,7 @@ def run(args):
                 for c,problem in problems.items():interlock=latch_interlock(session,c,problem.reason)
                 phase(active['phase'],motion_inhibited=interlock)
                 print('本场运动输出已锁定，仅继续观测。用 stop 结束，排除报警后重新启动。',flush=True)
+            certify_clearance = getattr(args,'certified_adjacent_clearance',False)
             for c in channels:
                 command = [sys.executable,'-u',str(SCRIPTS/'nero_safe_teleop.py'),
                            '--channel',c,'--hand','left' if c=='can1' else 'right',
@@ -502,11 +557,28 @@ def run(args):
                     command+=['--commission-up-mm',str(args.commission_up_mm)]
                 if args.rotation:
                     command.append('--rotation')
+                preview_offset = getattr(args,'right_preview_submit_ms',0.) if c=='can0' else 0.
+                preview_spacing = getattr(args,'right_preview_min_submit_ms',0.) if c=='can0' else 0.
+                right_phase = getattr(args,'right_submit_phase',False) and c=='can0' and c in selected
+                if (capture_baseline or preview_offset or preview_spacing) and c in selected:
+                    command.append('--timing-audit')
+                    if capture_baseline and c == selected[0]:
+                        command.append('--capture-quest-frames')
+                if preview_offset:
+                    command+=['--preview-submit-offset-ms',str(preview_offset)]
+                if preview_spacing:
+                    command+=['--preview-min-submit-ms',str(preview_spacing)]
+                if right_phase:
+                    command.append('--right-submit-phase')
+                if certify_clearance and c in selected:
+                    command.append('--certified-adjacent-clearance')
                 if args.posture_window_deg:
                     command+=['--posture-window-deg',str(args.posture_window_deg)]
                 if c not in selected:
                     command.append('--monitor-only')
-                elif not args.preview and not problems:
+                elif getattr(args,'follow_radius_mm',None) is not None:
+                    command+=['--follow-radius-mm',str(args.follow_radius_mm)]
+                if c in selected and not args.preview and not problems:
                     latest = STATE/(c+'.hold')
                     proof = latest.read_text().strip() if latest.exists() else held.get(c)
                     if not proof:
@@ -615,12 +687,19 @@ def run(args):
                 xr_stop.set()
             phase('finalizing')
             (session/'stop').touch()
-            for _,w in workers:
+            terminating=set()
+            for c,w in workers:
                 if w.poll() is None:
+                    terminating.add(c)
                     w.terminate()
+            stopped_before_ready=[]
             for c,w in workers:
                 w.wait()
                 path=session/c/'manifest.json'
+                # A stop can arrive while a worker is still importing, before
+                # it has installed its SIGTERM handler or begun control.
+                if stop and c in terminating and w.returncode==-signal.SIGTERM and not path.exists():
+                    stopped_before_ready.append(c)
                 if path.exists() and json.loads(path.read_text()).get('final_hold_joints_rad') is not None:
                     dest=STATE/(c+'.hold')
                     tmp=dest.with_suffix('.tmp')
@@ -632,13 +711,15 @@ def run(args):
             results=[f.result() for f in outputs]
             document(session/'session.json',dict(selected=selected, profile=args.profile, preview=args.preview,
                       channels={c:w.returncode for c,w in workers}, episodes=count, end_ns=end,
+                      stopped_before_ready=stopped_before_ready,
+                      certified_adjacent_clearance=getattr(args,'certified_adjacent_clearance',False),
                       motion_inhibited=read_interlock(session)))
         if read_interlock(session):
             print('会话已结束，运动锁定原因已保存至',session/'motion_inhibited.json',flush=True)
             return 3
         failures = []
         for channel,worker in workers:
-            if worker.returncode:
+            if worker.returncode and channel not in stopped_before_ready:
                 path = session/channel/'manifest.json'
                 record = json.loads(path.read_text()) if path.is_file() else {}
                 failures.append(f"{channel} exited {worker.returncode}: {record.get('error') or 'worker interrupted'} ({path})")
@@ -659,6 +740,11 @@ def main():
         if name!='enable':
             sub.add_argument('--keep-quest-boundary',action='store_true',help='沿用头显当前边界设置')
             sub.add_argument('--no-dashboard',dest='dashboard',action='store_false',help='不自动启动本机监视工作台')
+            sub.add_argument('--capture-baseline',action='store_true',help='保存原始 Quest 帧及双臂控制阶段时间戳')
+            sub.add_argument('--certified-adjacent-clearance',action='store_true',
+                             help='启动时验证相邻连杆的全范围间隙')
+            sub.add_argument('--follow-radius-mm',type=int,choices=range(5,76),metavar='5..75',
+                             help='可选，限制 TCP 和模型连杆相对本场起点的偏移')
         else:
             sub.set_defaults(dashboard=False)
         sub.add_argument('--profile',choices=['baseline','device'],default='device')
@@ -667,13 +753,20 @@ def main():
         field_test=sub.add_mutually_exclusive_group()
         field_test.add_argument('--commission-up-mm',type=int,choices=[5,30])
         if name=='teleop':
+            submit_timing=sub.add_mutually_exclusive_group()
+            submit_timing.add_argument('--right-preview-submit-ms',type=float,default=0.,
+                                       help='右臂零运动预演的提交相位，毫秒')
+            submit_timing.add_argument('--right-preview-min-submit-ms',type=float,default=0.,
+                                       help='右臂零运动预演中同次接手的最小候选间隔，毫秒')
+            submit_timing.add_argument('--right-submit-phase',action='store_true',
+                                       help='显式开启右臂 10 ms 提交相位')
             field_test.add_argument('--commission-horizontal-mm',type=int,choices=[5],
                                     help='水平验向测试，4 mm 目标半径，5 mm 实测边界，关闭夹爪跟随')
         else:
             sub.set_defaults(commission_horizontal_mm=None)
         sub.add_argument('--rotation',action='store_true')
         sub.add_argument('--posture-window-deg',type=int,choices=range(180),metavar='0..179',default=0,
-                         help='每个关节相对本场起始姿态的最大指令偏移度数，0 使用设备全范围')
+                         help='本场起点的单关节偏移窗口，0 使用设备和模型关节范围')
         sub.add_argument('--duration',type=int,choices=range(601),metavar='0..600',default=0)
     for name in ('next','redo','stop','input-stop','input-status','input-start'):
         subs.add_parser(name)
@@ -682,7 +775,7 @@ def main():
     boundary.add_argument('--transport',choices=['auto','usb','wifi'],default='auto')
     wifi=subs.add_parser('wifi',help='连接已登记的无线 Quest 并准备头显输入')
     wifi.add_argument('--ip',help='路由器分配给头显的新 IPv4，可选')
-    subs.add_parser('drives',help='被动检查双臂关节和夹爪驱动')
+    subs.add_parser('drives',help='被动检查双臂驱动和现场运动暂停状态')
     clear=subs.add_parser('clear-collision',help='已承托且解除接触后，清除一个失能关节的碰撞锁存')
     clear.add_argument('--arm',choices=CHANNELS,required=True)
     clear.add_argument('--joint',type=int,choices=range(1,8),required=True)
@@ -707,7 +800,8 @@ def main():
     if args.action=='drives':
         problems=drive_problems(list(CHANNELS),show=True)
         report_drive_recovery(problems)
-        return 3 if problems else 0
+        inhibited=report_site_motion_inhibits(CHANNELS)
+        return 3 if problems or inhibited else 0
     if args.action=='clear-collision':
         from nero_drive_check import clear_collision
         return clear_collision(args.arm,args.joint)
@@ -764,9 +858,27 @@ def main():
         return replay(args.episode.resolve(), args.output)
     if args.commission_horizontal_mm and (args.rotation or args.profile!='device'):
         p.error('水平验向使用 device 平移模式')
+    preview_offset = getattr(args,'right_preview_submit_ms',0.)
+    preview_spacing = getattr(args,'right_preview_min_submit_ms',0.)
+    if not (0<=preview_offset<20 and 0<=preview_spacing<20) or ((preview_offset or preview_spacing) and (
+            not args.preview or args.profile!='device' or args.arms not in ('can0','both')
+            or args.commission_up_mm or args.commission_horizontal_mm)):
+        p.error('右臂提交节拍参数需要普通 device --preview，且小于 20 ms')
+    if getattr(args,'right_submit_phase',False) and (args.profile!='device' or args.arms not in ('can0','both')
+            or args.commission_up_mm or args.commission_horizontal_mm):
+        p.error('右臂 10 ms 提交相位需要启用右臂的普通 device 跟随')
+    if getattr(args,'certified_adjacent_clearance',False) and (args.profile!='device'
+            or args.commission_up_mm or args.commission_horizontal_mm):
+        p.error('--certified-adjacent-clearance 需要普通 device 跟随')
+    if getattr(args,'capture_baseline',False) and (args.profile!='device' or not args.rotation
+                                                   or args.commission_up_mm or args.commission_horizontal_mm):
+        p.error('--capture-baseline 需要 device + --rotation，使用普通跟随模式')
     if args.profile=='device' and not args.preview and not args.site_clear:
         p.error('use --site-clear after checking intended movements and empty grippers')
     if args.posture_window_deg and args.profile!='device':p.error('posture window requires device profile')
+    if getattr(args,'follow_radius_mm',None) is not None and (
+            args.profile!='device' or args.commission_up_mm or args.commission_horizontal_mm):
+        p.error('--follow-radius-mm 需要普通 device 跟随')
     return run(args)
 
 

@@ -121,6 +121,16 @@ def decode(frame):
     return poses,buttons
 
 
+def head_tracking_problem(frame):
+    if frame.get('transport_ack_valid') is False:
+        return 'transport_ack'
+    if not frame['visible']:
+        return 'hidden'
+    if frame['head'] is None:
+        return 'emulated_position' if frame.get('head_tracking_problem')=='emulated_position' else 'no_pose'
+    return None
+
+
 class FrameHub:
     def __init__(self):
         self.condition=threading.Condition()
@@ -134,8 +144,11 @@ class FrameHub:
         self.visible = False
         self.hands = []
         self.has_head = False
+        self.head_problem = None
+        self.hand_tracking = False
         self.room = None
         self.connections = 0
+        self.stream_subscribers = 0
         self.connected = False
         self.link_error = ''
         self.continuity = HeadingContinuity()
@@ -157,6 +170,8 @@ class FrameHub:
                         hands=self.hands if fresh else [],connected=self.connected,
                         connections=self.connections,link_error=self.link_error,
                         room_identified=fresh and self.room is not None,
+                        head_tracking_problem=self.head_problem if fresh else None,
+                        hand_tracking=fresh and self.hand_tracking,
                         heading_continuity=True,heading_epoch=self.continuity.epoch,
                         heading_epoch_reason=self.continuity.reason)
 
@@ -168,6 +183,8 @@ class FrameHub:
             epoch=self.continuity.update(room,head_pose,self.last_frame,data.get('device_ms'))
             self.visible=data['visible']
             self.has_head=data['head'] is not None
+            self.head_problem=head_tracking_problem(data)
+            self.hand_tracking=self.head_problem is None and data.get('hand_tracking') is True
             self.room=room
             self.hands=list(data['hands'])
             data=dict(data,connection_epoch=self.connections,heading_epoch=epoch,
@@ -180,7 +197,7 @@ class FrameHub:
 class QuestLink:
     def __init__(self,adb,port,token):
         self.adb, self.port = adb,port
-        self.url=f'http://127.0.0.1:{PORT}/{token}/?v=boot-2'
+        self.url=f'http://127.0.0.1:{PORT}/{token}/?v=boot-4'
         self.wireless=len(adb)>=3 and adb[2].endswith(':5555')
         self.next_connect=0.
         self.next_network_probe=0.
@@ -383,6 +400,7 @@ class QuestLink:
 class PageRecovery:
     """Keep one request pending through boot, wake, and confirmed page presentation."""
     routes=('systemux://browser','apk://com.oculus.browser','android')
+    HEAD_POSE_REOPEN_S=15.  # Give the page's 12 s exit timer the first chance.
     def __init__(self,link,desktop,previous_port=None):
         self.link,self.desktop,self.previous_port=link,desktop,previous_port
         self.pending=True
@@ -391,6 +409,9 @@ class PageRecovery:
         self.retry_delay=8.
         self.next_probe=0.
         self.route_index=0
+        self.woke_for_head_loss=False
+        self.head_loss_started=None
+        self.reopened_for_head_loss=False
 
     def step(self,health,requested,now):
         if requested:self.pending=True
@@ -400,7 +421,16 @@ class PageRecovery:
             self.retry_delay=8.
             self.route_index=0
             self.next_open=now+self.retry_delay
+            self.woke_for_head_loss=False
+            self.head_loss_started=None
+            self.reopened_for_head_loss=False
             return 'waiting_page'
+        head_lost=(health['state']=='hidden_or_no_head' and health['connected'] and
+                   health.get('head_tracking_problem') in ('emulated_position','no_pose'))
+        if not head_lost:
+            self.head_loss_started=None
+        elif self.head_loss_started is None:
+            self.head_loss_started=now
         if now<self.next_probe:return None
         self.next_probe=now+2.
         repaired=self.link.repair(self.previous_port)
@@ -419,6 +449,7 @@ class PageRecovery:
         awake=self.link.awake()
         if self.need_wake or not awake:
             self.link.wake(self.desktop)
+            self.woke_for_head_loss |= head_lost
             self.need_wake=False
             return 'waking'
         panel=self.link.foreground_panel()
@@ -427,6 +458,17 @@ class PageRecovery:
             self.retry_delay=8.
             self.route_index=0
             return panel
+        if self.desktop and head_lost and not self.woke_for_head_loss:
+            self.link.wake(True)
+            self.woke_for_head_loss=True
+            return 'waking'
+        if (head_lost and not self.reopened_for_head_loss and
+                now-self.head_loss_started >= self.HEAD_POSE_REOPEN_S):
+            # A retained page from an older version may never exit its XR session.
+            self.link.show()
+            self.reopened_for_head_loss=True
+            self.next_open=now+self.retry_delay
+            return 'reopening_tracking'
         if recent_frames:return 'waiting_frames'
         if recent_page:
             self.pending=False
@@ -447,7 +489,8 @@ class PageRecovery:
 
 
 @contextmanager
-def _serve_world(env,hub=None,persistent_token=None):
+def _serve_world_http(hub,token,*,threaded_stream=True):
+    """Run the loopback Quest protocol without opening or configuring a headset."""
     import asyncio
     from concurrent.futures import Future
     from tornado.httpserver import HTTPServer
@@ -455,12 +498,16 @@ def _serve_world(env,hub=None,persistent_token=None):
     from tornado.web import Application, RequestHandler
     from tornado.websocket import WebSocketHandler
 
-    adb=[str(ROOT/'scripts/adb.sh'),'-s',env.get('QUEST_USB_SERIAL') if not env.get('QUEST_IP') else env['QUEST_IP']+':5555']
-    token=persistent_token or secrets.token_urlsafe(24)
-    hub=hub or FrameHub()
     hub.present=threading.Event()
     peer=None
+    frame_available=None
     ready=Future()
+
+    def wake_streams():
+        nonlocal frame_available
+        waiting=frame_available
+        frame_available=asyncio.Event()
+        waiting.set()
 
     class Page(RequestHandler):
         def get(self):
@@ -483,7 +530,7 @@ def _serve_world(env,hub=None,persistent_token=None):
         def post(self):
             data=json.loads(self.request.body)
             state=data.get('state')
-            if state in ('waiting','starting','tracking','ended','error','reconnecting') and data.get('shown') is True:
+            if state in ('waiting','starting','tracking','tracking_lost','retry_tracking','ended','error','reconnecting') and data.get('shown') is True:
                 with hub.condition:
                     hub.page_state=state
                     hub.page_detail=str(data.get('detail',''))[:180]
@@ -513,15 +560,21 @@ def _serve_world(env,hub=None,persistent_token=None):
         def on_message(self,message):
             if peer is not self:return
             try:
+                received_ns=time.monotonic_ns()
                 data=json.loads(message)
                 poses,_=decode(data)
                 ack=int(data.get('ack') or 0)
                 # Timestamp originates on this host and was echoed by this
                 # socket. A delayed frame can never acquire a fresh receipt age.
-                if ack not in self.challenges or not 0<=time.monotonic_ns()-ack<250_000_000:
-                    data=dict(data,visible=False,hands={},head=None)
+                ack_valid=ack in self.challenges and 0<=time.monotonic_ns()-ack<250_000_000
+                if not ack_valid:
+                    data=dict(data,visible=False,hands={},head=None,
+                              rejected_pose={key:data[key] for key in ('visible','hands','head')})
                     poses={}
+                data.update(websocket_received_ns=received_ns,transport_ack_valid=ack_valid)
                 hub.publish(data,poses.get('head'))
+                if not threaded_stream:
+                    wake_streams()
                 self.issue_ack()
             except (ValueError,KeyError,TypeError):
                 self.close(1003,'invalid frame')
@@ -542,23 +595,49 @@ def _serve_world(env,hub=None,persistent_token=None):
             self.set_header('Cache-Control','no-store')
             self.set_header('Connection','close')
             await self.flush()
-            current=hub.sequence
+            with hub.condition:
+                current=hub.sequence
+                hub.stream_subscribers+=1
+                hub.condition.notify_all()
             def next_batch():
                 with hub.condition:
                     hub.condition.wait_for(lambda:hub.sequence>current or hub.stopped.is_set(),timeout=.4)
                     return [(s,b) for s,b in hub.history if s>current]
             try:
                 while not hub.stopped.is_set() and not self.request.connection.stream.closed():
-                    batch=await asyncio.to_thread(next_batch)
+                    if threaded_stream:
+                        batch=await asyncio.to_thread(next_batch)
+                    else:
+                        # Publishing and this snapshot both run in the server
+                        # loop. Capture the current signal before reading history
+                        # so a frame cannot arrive between the snapshot and wait.
+                        available=frame_available
+                        with hub.condition:
+                            batch=[(s,b) for s,b in hub.history if s>current]
+                        if not batch:
+                            try:
+                                await asyncio.wait_for(available.wait(),timeout=.4)
+                            except asyncio.TimeoutError:
+                                pass
+                            continue
                     if batch:
                         current=batch[-1][0]
                         self.write(b''.join(line for _,line in batch))
                         await self.flush()
             except StreamClosedError:
                 pass
+            except asyncio.CancelledError:
+                if not hub.stopped.is_set():
+                    raise
+            finally:
+                with hub.condition:
+                    hub.stream_subscribers-=1
+                    hub.condition.notify_all()
 
     def serve():
         async def run():
+            nonlocal frame_available
+            frame_available=asyncio.Event()
             app=Application([(f'/{token}/',Page),(f'/{token}/status',Status),(f'/{token}/health',Health),
                              (f'/{token}/frame',Frames),(f'/{token}/stream',Stream),(f'/{token}/present',Present)],
                             websocket_max_message_size=8192,log_function=lambda handler:None)
@@ -580,12 +659,26 @@ def _serve_world(env,hub=None,persistent_token=None):
     thread.start()
     port,loop,done=ready.result(timeout=5)
     def stop_server():
+        def shutdown():
+            frame_available.set()
+            done.set()
+
         hub.stopped.set()
         with hub.condition:hub.condition.notify_all()
-        loop.call_soon_threadsafe(done.set)
+        loop.call_soon_threadsafe(shutdown)
         thread.join(timeout=3)
-    with ExitStack() as scope:
-        scope.callback(stop_server)
+    try:
+        yield port
+    finally:
+        stop_server()
+
+
+@contextmanager
+def _serve_world(env,hub=None,persistent_token=None):
+    adb=[str(ROOT/'scripts/adb.sh'),'-s',env.get('QUEST_USB_SERIAL') if not env.get('QUEST_IP') else env['QUEST_IP']+':5555']
+    token=persistent_token or secrets.token_urlsafe(24)
+    hub=hub or FrameHub()
+    with _serve_world_http(hub,token) as port, ExitStack() as scope:
         link=QuestLink(adb,port,token)
         previous=read_registry()
         old_port=None
@@ -648,14 +741,22 @@ def describe(health):
         return 'Quest 连接待恢复：'+health['link_error']
     state=health.get('state')
     if state in ('tracking','hidden_or_no_head'):
-        identity='房间标识已确认' if health.get('room_identified') else '旧页面未提供房间标识'
+        identity='已收到房间坐标系标识' if health.get('room_identified') else '旧页面未提供房间标识'
         if state=='hidden_or_no_head':
-            return f'头显追踪暂停，请恢复房间追踪并保持浏览器在前台，{identity}'
-        hands=','.join(health['hands']) or '未看到手柄'
+            problem=health.get('head_tracking_problem')
+            if problem=='emulated_position':
+                return 'Quest 当前仅有方向追踪（3DoF）。等候头显恢复真实位置，持续失效时追踪页会返回入口'
+            if problem=='transport_ack':
+                return 'Quest 帧的连接确认已过期，正在等待新鲜位姿'
+            return '头显追踪暂停，请保持浏览器在前台并等候位置追踪恢复'
+        hands=','.join(health['hands'])
+        if not hands:
+            hands='已识别手势，请拿起并唤醒 Touch 手柄' if health.get('hand_tracking') else '未看到手柄'
         return f"房间追踪已连接，帧 {health['sequence']}，帧龄 {health['frame_age_s']*1000:.0f} ms，{hands}，{identity}"
     if health.get('source')=='quest-local-floor-v1':return f"旧版输入服务，累计 {health.get('sequence',0)} 帧"
     if state=='booting':return 'Quest 正在开机，等待 Android 输入和活动服务就绪'
     if state=='waking':return '正在唤醒 Quest，等待显示恢复'
+    if state=='reopening_tracking':return '正在重新打开 Quest 追踪页'
     if state in PANEL_HINTS:return PANEL_HINTS[state]
     if state=='shell_no_page':
         return 'Quest 系统占位窗口在前台，追踪页尚无可见回报。若只看到虚拟房间，可在原地回正视图；主机继续尝试打开页面'
@@ -664,6 +765,8 @@ def describe(health):
         return '尚未收到当前追踪页的可见心跳，主机正在恢复连接并打开页面'
     if state in ('reconnecting','waiting_frames'):return '正在等待新的房间位姿帧，连接会自动重试'
     if state=='starting':return '头显已收到点击，'+(health.get('page_detail') or '正在申请房间追踪')
+    if state=='retry_tracking':
+        return health.get('page_detail') or '位置持续不可用，已退出失效追踪。请在头显选择「进入手柄追踪」。'
     if state=='error':return 'Quest 浏览器启动追踪失败：'+(health.get('page_detail') or '请查看页面提示后重新进入')
     return 'Quest 追踪页已显示；请用右手柄指向「进入手柄追踪」，扣一下食指扳机'
 
@@ -839,6 +942,7 @@ class WorldReader:
         self.running=False
         self._stop=threading.Event()
         self._lock=threading.Lock()
+        self._hand_changed=threading.Condition(self._lock)
         self._packet=({}, {}, 0, 0., 0)
         self._source_stamp=None
         self._host_gap_s=self._source_gap_s=None
@@ -850,6 +954,10 @@ class WorldReader:
         self._room=None
         self._change='waiting_for_frames'
         self.packet_sink=None
+        self.raw_packet_sink=None
+        self.trace_delivery=False
+        self._reader_received_ns=None
+        self._head_problem=None
         self.error=None
         self.visible=False
         self.dropped=0
@@ -889,12 +997,15 @@ class WorldReader:
                 self._room=None
                 self._source_stamp=None
                 self._host_gap_s=self._source_gap_s=None
+                self._reader_received_ns=None
+                self._head_problem=None
                 self._transport_gap_at=0.
                 self._paced_frames=PACED_RECOVERY_FRAMES
                 self._change='reader_disconnected'
                 for key in self._hand_epoch:
                     self._hand_epoch[key]+=1
                     self._hand_change[key]=self._change
+                self._hand_changed.notify_all()
             if last!=seq:delay=.2
             if self._stop.wait(delay):break
             delay=min(2.,delay*2)
@@ -904,22 +1015,29 @@ class WorldReader:
             if port.isdecimal() and self.path==f'/{token}/stream':
                 self.port=int(port)
     def _read(self):
+        conn=http.client.HTTPConnection('127.0.0.1',self.port,timeout=5)
         try:
-            self.conn=http.client.HTTPConnection('127.0.0.1',self.port,timeout=5)
-            self.conn.request('GET',self.path)
-            self.stream_socket=self.conn.sock
-            self.stream_socket.settimeout(None)
-            res=self.conn.getresponse()
+            self.conn=conn
+            conn.request('GET',self.path)
+            stream_socket=conn.sock
+            self.stream_socket=stream_socket
+            if not self.running:
+                return
+            if stream_socket is None:
+                raise OSError('Quest stream closed while connecting')
+            stream_socket.settimeout(None)
+            res=conn.getresponse()
             if res.status!=200:raise RuntimeError('world stream unavailable')
             last_generation=last_frame=last_device=None
             self.error=None
             generation=self.packet()[-1]
             for line in res:
                 if not self.running:break
+                reader_received_ns=time.monotonic_ns() if self.trace_delivery or self.raw_packet_sink else None
                 # Also avoid delayed ACKs when attaching to a hub started by
                 # an earlier version. Both endpoints of this stream are local.
                 if hasattr(socket,'TCP_QUICKACK'):
-                    self.stream_socket.setsockopt(socket.IPPROTO_TCP,socket.TCP_QUICKACK,1)
+                    stream_socket.setsockopt(socket.IPPROTO_TCP,socket.TCP_QUICKACK,1)
                 seq,t,frame=json.loads(line)
                 room=heading_identity(frame)
                 poses,buttons=decode(frame)
@@ -929,6 +1047,8 @@ class WorldReader:
                     raise ValueError('invalid XR sample time')
                 with self._lock:
                     old_poses,old_buttons,old_seq,old_t,_=self._packet
+                    old_transport=self._packet_timing()
+                    old_visible=self.visible
                     host_gap=t-old_t if last_generation is not None else None
                     source_gap=(device_ms-last_device)/1000 if source==last_generation else None
                     self.dropped+=max(0,seq-old_seq-1) if old_seq else 0
@@ -969,6 +1089,7 @@ class WorldReader:
                         self._paced_frames=PACED_RECOVERY_FRAMES
                     self._room=room
                     self.visible=frame['visible']
+                    hand_changed=False
                     for key,primary,stop in (('l','X','Y'),('r','A','B')):
                         hand_change=change if old_seq and last_generation is not None else None
                         if hand_change is None and key in old_poses and key not in poses:
@@ -980,21 +1101,36 @@ class WorldReader:
                         if hand_change is not None:
                             self._hand_epoch[key]+=1
                             self._hand_change[key]=hand_change
+                            hand_changed=True
                     self._packet=(poses,buttons,seq,t,generation)
                     self._source_stamp=device_ms/1000
                     self._host_gap_s,self._source_gap_s=host_gap,source_gap
+                    self._reader_received_ns=reader_received_ns
+                    self._head_problem=head_tracking_problem(frame)
+                    if hand_changed or old_visible!=self.visible or old_transport!=self._packet_timing():
+                        self._hand_changed.notify_all()
                 last_generation=source
                 last_frame,last_device=frame['frame'],device_ms
                 if self.packet_sink:self.packet_sink(seq,t,poses,buttons)
+                if self.raw_packet_sink:self.raw_packet_sink(seq,t,frame,reader_received_ns)
         except (OSError,ValueError,RuntimeError,http.client.HTTPException) as e:
             self.error=str(e)
         finally:
-            self.visible=False
-            if self.conn:self.conn.close()
+            with self._hand_changed:
+                self.visible=False
+                self._hand_changed.notify_all()
+            conn.close()
     def packet(self):
         with self._lock:return self._packet
     def _packet_timing(self):
         return self._transport_gap_at, self._paced_frames<PACED_RECOVERY_FRAMES
+
+    def wait_for_hand_change(self,key,epoch,transport,deadline):
+        """Wake for invalidation or the planned submission time, whichever comes first."""
+        with self._hand_changed:
+            return self._hand_changed.wait_for(
+                lambda: self._hand_epoch[key]!=epoch or not self.visible or self._packet_timing()!=transport,
+                timeout=max(0.,deadline-time.monotonic()))
 
     def hand_packet(self,key,*,timed=False,transport=False):
         with self._lock:
@@ -1018,6 +1154,10 @@ class WorldReader:
                         xr_frame_interval_s=self._source_gap_s,transport_catching_up=self._packet_timing()[1])
             if key is not None:
                 result['last_hand_change']=self._hand_change[key]
+            if self.trace_delivery:
+                result['reader_received_ns']=self._reader_received_ns
+            if self._head_problem is not None:
+                result['head_tracking_problem']=self._head_problem
             return result
     def get_stream_status(self,key=None):
         p=self.packet()

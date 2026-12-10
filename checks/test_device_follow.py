@@ -8,8 +8,25 @@ from scipy.spatial.transform import Rotation
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
-from nero_safe_teleop import (DeviceEnvelope, FollowClutch, Model, MotionRejected,
+from auto_research_teleop import DirectionRampEnvelope
+from nero_safe_teleop import (DEVICE_FOLLOW_LIMIT_CENTERING_GAIN, DEVICE_FOLLOW_LIMIT_ROTATION_SCALE,
+                              CollisionClearanceReuse, DeviceEnvelope, TaskRampEnvelope, FollowClutch, Model, MotionRejected,
                               FollowInterruption, JOINT_MARGIN_RAD, ClutchReference, GripFilter, map_translation)
+from quest_trajectory_ik import residual_jacobian
+
+
+def test_offline_pose_residual_jacobian_matches_linear_and_rotational_differences():
+    model = device_model()
+    q = np.array([.41,1.47,1.07,1.20,-.07,-.70,-.208])
+    target = model.pose(q + [.02,-.045,.03,-.03,-.02,.03,.02])
+    _, analytic = residual_jacobian(model,q,target,.14)
+    epsilon = 1e-6
+    finite_difference = np.column_stack([
+        (residual_jacobian(model,q+delta,target,.14)[0]-
+         residual_jacobian(model,q-delta,target,.14)[0])/(2*epsilon)
+        for delta in np.eye(7)*epsilon
+    ])
+    assert analytic == pytest.approx(finite_difference,abs=1e-8)
 
 
 def test_sampled_grip_filter_uses_short_rotation_and_drops_tracking_gap():
@@ -58,6 +75,54 @@ def test_encoder_lead_shrinks_only_existing_segment():
     assert env.fit_latest_feedback(start,end,observed,.02) is None
 
 
+def test_blocked_waypoint_retains_prior_target_at_rounded_lead_boundary(monkeypatch):
+    model = device_model()
+    observed = np.array([.5148197694607674,1.4006092714329295,-1.5065856636140251,1.8299777207160546,
+                         -.04569271981721155,.21219713045747057,.29852111526111014])
+    env = DeviceEnvelope(model,observed)
+    lead = model.joint_speed[0]*.04
+    env.last[0] = observed[0]-lead
+    assert abs(env.last[0]-observed[0])>lead
+    previous = env.last.copy()
+    wanted = previous.copy()
+    wanted[2] += .02
+    rejected = []
+
+    def block_moving_goal(goal):
+        assert not np.array_equal(goal,previous)
+        rejected.append(goal.copy())
+        raise MotionRejected('test collision')
+
+    monkeypatch.setattr(env,'check',block_moving_goal)
+    command, reason = env.plan(model.pose(wanted),observed,.02)
+    assert rejected and reason=='joint path blocked'
+    assert np.array_equal(command,previous)
+    displaced = observed.copy()
+    displaced[0] += .001
+    with pytest.raises(FollowInterruption,match='feedback lead'):
+        env.plan(model.pose(wanted),displaced,.02)
+
+
+def test_planning_reserve_only_limits_new_outward_progress():
+    model = device_model()
+    observed = np.array([.41,1.47,1.07,1.20,-.07,-.70,-.208])
+    reserve = np.deg2rad(.01)
+    env = DeviceEnvelope(model,observed,feedback_lead_reserve_rad=reserve)
+    hard_lower, hard_upper = env.feedback_lead_bounds(observed)
+    lower, upper = env.feedback_lead_bounds(observed,observed)
+    assert lower==pytest.approx(hard_lower+reserve)
+    assert upper==pytest.approx(hard_upper-reserve)
+
+    next_sample = observed.copy()
+    next_sample[0] -= np.deg2rad(.008)
+    assert not env.outside_feedback_lead(upper,next_sample)
+    new_lower, new_upper = env.feedback_lead_bounds(next_sample,upper)
+    assert new_upper[0]==upper[0]
+    assert new_lower[0]<upper[0]
+    next_sample[0] -= .001
+    assert env.outside_feedback_lead(upper,next_sample)
+
+
 def device_model():
     model = Model()
     device = json.loads((ROOT/'reports/session_device_limits.json').read_text())['can0']
@@ -67,6 +132,124 @@ def device_model():
     model.lower = np.maximum(model.lower, [j['min_angle_limit'] for j in limits])
     model.upper = np.minimum(model.upper, [j['max_angle_limit'] for j in limits])
     return model
+
+
+@pytest.mark.parametrize('link_radius',[None,.025])
+def test_device_workspace_saturates_and_allows_reversal_with_the_same_clutch(link_radius):
+    model = device_model()
+    start = np.array([.41,1.47,1.07,1.20,-.07,-.70,-.208])
+    model.joint_acc = np.full(7, 3.)
+    envelope = DeviceEnvelope(model,start,workspace_radius_m=.025,link_workspace_radius_m=link_radius,posture_window_deg=25,
+                              joint_limit_reserve_deg=5.,step_speed_limits=(np.deg2rad(20.),.05))
+    center = envelope.start_pose.translation.copy()
+    hand = np.eye(4)
+    reference = ClutchReference(hand,envelope.start_pose,np.eye(3),False)
+    perturbation = start.copy()
+    perturbation[0] += .2
+    direction = model.pose(perturbation).translation-center
+    direction /= np.linalg.norm(direction)
+    workspace_hits = []
+
+    def send(travel):
+        hand[:3,3] = travel * direction
+        _,target = reference.targets(hand)
+        previous = envelope.last.copy()
+        goal,limited = envelope.plan(target,previous,.02)
+        pose = model.pose(goal)
+        assert np.linalg.norm(pose.translation-center)<=.025+1e-9
+        assert np.linalg.norm(pose.translation-model.pose(previous).translation)<=.001+1e-9
+        assert np.max(np.abs(goal-previous))<=np.deg2rad(20.)*.02+1e-9
+        if envelope.link_workspace is not None:
+            assert envelope.link_workspace.displacement(goal).max()<=link_radius+1e-9
+        workspace_hits.append(envelope.workspace_limited)
+        if limited or reference.projected:
+            reference.commit(hand,target,pose,bool(limited))
+        return np.linalg.norm(pose.translation-center)
+
+    distances = [send(d) for d in np.linspace(0.,.18,150)]
+    for _ in range(8):
+        stopped = send(.18)
+    assert max(distances)>(.023 if link_radius is None else .015)
+    assert stopped==pytest.approx(distances[-1],abs=.0005)
+    assert any(workspace_hits)
+    retreat = [send(d) for d in np.linspace(.18,.155,25)]
+    assert retreat[-1]<stopped-.008
+    assert np.array_equal(envelope.origin,start)
+
+
+@pytest.mark.parametrize('radius',[None,.005])
+def test_device_workspace_rejects_outward_goals_from_new_feedback_and_allows_inward(radius):
+    model = device_model()
+    start = np.array([.41,1.47,1.07,1.20,-.07,-.70,-.208])
+    near = start.copy()
+    near[5] = model.lower[5]+.025
+    envelope = DeviceEnvelope(model,near,workspace_radius_m=radius,joint_limit_reserve_deg=5.)
+    low,high = envelope.joint_bounds(near)
+    assert low[5]==near[5]
+    assert high[5]>near[5]
+    outward = near.copy()
+    outward[5] -= .002
+    with pytest.raises(MotionRejected,match='soft joint boundary'):
+        envelope._path(near,outward,measured=True)
+    inward = near.copy()
+    inward[5] += .002
+    envelope._path(near,inward,measured=True)
+
+    beyond = near.copy()
+    beyond[0] += .035
+    assert np.linalg.norm(model.pose(beyond).translation-envelope.start_pose.translation)>.005
+    if radius is None:
+        envelope._path(near,beyond,measured=True)
+    else:
+        with pytest.raises(MotionRejected,match='TCP workspace boundary'):
+            envelope._path(near,beyond,measured=True)
+        assert envelope.fit_latest_feedback(near,beyond,near,.02) is None
+    envelope._path(beyond,near,measured=True)
+
+
+def test_device_workspace_rejects_link_travel_even_with_tcp_inside_radius():
+    model = device_model()
+    start = np.deg2rad([-11.77,92.29,-80.56,22.78,-1.26,3.83,61.08])
+    fault_pose = np.deg2rad([-17.14,94.68,-76.23,9.65,-7.96,10.02,74.94])
+    envelope = DeviceEnvelope(model,start,workspace_radius_m=.03,link_workspace_radius_m=.03,
+                              posture_window_deg=25,joint_limit_reserve_deg=5.)
+    assert np.linalg.norm(model.pose(fault_pose).translation-envelope.start_pose.translation)<.015
+    assert envelope.link_workspace.displacement(fault_pose).max()>.040
+    previous = fault_pose-.01*(fault_pose-start)
+    tcp_only = DeviceEnvelope(model,start,workspace_radius_m=.03,posture_window_deg=25,
+                              joint_limit_reserve_deg=5.)
+    tcp_only._path(previous,fault_pose,measured=True)
+    with pytest.raises(MotionRejected,match='link workspace boundary'):
+        envelope._path(previous,fault_pose,measured=True)
+    envelope._path(start,start+.1*(fault_pose-start),measured=True)
+    envelope._path(fault_pose,previous,measured=True)
+
+
+@pytest.mark.parametrize('ramp',['task','direction'])
+def test_task_ramp_preserves_acceleration_bounds_and_never_coasts_on_reversal(ramp):
+    model = device_model()
+    model.joint_acc = np.full(7, 5.)
+    start = np.array([.41,1.47,1.07,1.20,-.07,-.70,-.208])
+    candidate = (TaskRampEnvelope(model, start, damping=.025, separate_errors=True)
+                 if ramp=='task' else DirectionRampEnvelope(model, start, blend=.70, guard=True))
+    candidate.velocity = np.array([.01,.04,.06,-.30,.02,-.08,.20])
+    interval = .02
+    travel = np.array([.004,.003,-.001,.005,-.002,-.002,0.])
+    requested = travel / interval
+    lower, upper = np.minimum(requested,0.), np.maximum(requested,0.)
+    acceleration_step = model.joint_acc * interval
+    low = np.clip(candidate.velocity - acceleration_step,lower,upper)
+    high = np.clip(candidate.velocity + acceleration_step,lower,upper)
+    reference = np.clip(requested,low,high)
+    velocity = candidate.ramp_velocity(travel,interval)
+    assert np.all(velocity >= low-1e-12) and np.all(velocity <= high+1e-12)
+    assert velocity[3]==velocity[6]==0.
+    assert np.array_equal(candidate.ramp_velocity(np.zeros(7),interval), np.zeros(7))
+    pin = model.pin
+    jacobian = pin.computeFrameJacobian(model.model,model.data,start,model.frame,pin.ReferenceFrame.LOCAL)
+    before = np.linalg.norm((jacobian @ (reference - requested)).reshape(2,3),axis=1)
+    after = np.linalg.norm((jacobian @ (velocity - requested)).reshape(2,3),axis=1)
+    assert np.all(after<=before+1e-12)
 
 
 @pytest.mark.parametrize('side',[0,1])
@@ -168,10 +351,37 @@ def test_stationary_encoder_caps_lead_and_discontinuous_feedback_requires_clutch
         env.plan(target,shifted,.02)
 
 
-def test_capture_window_is_fixed_across_clutches_and_recovers_without_snapping():
+def test_limit_aware_mixed_motion_keeps_more_translation_within_joint_bounds():
+    model = device_model()
+    origin = np.array([.41,1.47,1.07,1.20,-.07,-.70,-.208])
+    baseline = DeviceEnvelope(model,origin,joint_limit_reserve_deg=5.)
+    priority = DeviceEnvelope(model,origin,joint_limit_reserve_deg=5.,
+                              limit_rotation_scale=DEVICE_FOLLOW_LIMIT_ROTATION_SCALE,
+                              limit_centering_gain=DEVICE_FOLLOW_LIMIT_CENTERING_GAIN)
+    low,high = baseline.joint_bounds(origin)
+    current = origin.copy()
+    current[3] = high[3]-.006
+    target = model.pose(current)
+    target.translation += np.array([.025,.01,0.])
+    target.rotation = model.pin.exp3(np.array([.1,.12,-.1]))@target.rotation
+    for envelope in (baseline,priority):
+        envelope.last = envelope.hold_at(current)
+    ordinary,_ = baseline.plan(target,current,.02)
+    optimized,_ = priority.plan(target,current,.02)
+    ordinary_error = np.linalg.norm(model.pose(ordinary).translation-target.translation)
+    optimized_error = np.linalg.norm(model.pose(optimized).translation-target.translation)
+    assert optimized_error < ordinary_error-.005
+    assert np.all(optimized>=low-1e-12) and np.all(optimized<=high+1e-12)
+    assert np.all(np.abs(optimized-current)<=.02*model.joint_speed+1e-12)
+    model.validate(optimized)
+
+
+@pytest.mark.parametrize('limit_aware',[False,True])
+def test_capture_window_is_fixed_across_clutches_and_recovers_without_snapping(limit_aware):
     m=device_model()
     q=np.array([.41,1.47,1.07,1.20,-.07,-.70,-.208])
-    planner=DeviceEnvelope(m,q,posture_window_deg=3)
+    options=dict(limit_rotation_scale=.25,limit_centering_gain=12.) if limit_aware else {}
+    planner=DeviceEnvelope(m,q,posture_window_deg=3,**options)
     far=q.copy()
     far[6]+=.6
     samples=[]
@@ -194,10 +404,12 @@ def test_capture_window_is_fixed_across_clutches_and_recovers_without_snapping()
     assert planner.origin==pytest.approx(q)
 
 
-def test_posture_preference_cannot_move_a_stationary_tcp():
+@pytest.mark.parametrize('limit_aware',[False,True])
+def test_posture_preference_cannot_move_a_stationary_tcp(limit_aware):
     m=device_model()
     q=np.array([.41,1.47,1.07,1.20,-.07,-.70,-.208])
-    env=DeviceEnvelope(m,q)
+    options=dict(limit_rotation_scale=.25,limit_centering_gain=12.) if limit_aware else {}
+    env=DeviceEnvelope(m,q,**options)
     moved=q+np.array([.25,0.,-.15,0.,.2,0.,-.1])
     env.last=env.hold_at(moved)
     target=m.pose(moved)
@@ -231,6 +443,66 @@ def test_projected_translation_returns_without_replaying_stale_rotation():
     assert hold.homogeneous==pytest.approx(tcp.homogeneous,abs=1e-10)
     ref.reanchor(hand,accepted)
     assert ref.targets(hand)[1].homogeneous==pytest.approx(accepted.homogeneous)
+
+
+def test_directional_projection_recovers_on_reversal_without_tangential_or_still_correction():
+    model = device_model()
+    tcp = model.pose(np.array([.41,1.47,1.07,1.20,-.07,-.70,-.208]))
+    hand = np.eye(4)
+    reference = ClutchReference(hand,tcp,np.eye(3),True,directional_return=1.)
+    hand[0,3] = .05
+    _,target = reference.targets(hand)
+    accepted = target.copy()
+    accepted.translation[0] -= .01
+    reference.commit(hand,target,accepted,True)
+    assert reference.targets(hand)[1].homogeneous == pytest.approx(accepted.homogeneous)
+    tangent = hand.copy()
+    tangent[1,3] = .008
+    assert reference.targets(tangent)[1].translation-accepted.translation == pytest.approx([0.,.008,0.])
+    inward = hand.copy()
+    inward[0,3] -= .002
+    assert reference.targets(inward)[1].translation-accepted.translation == pytest.approx([-.0012,0.,0.])
+
+
+def test_split_projection_keeps_the_reference_for_the_unlimited_modality():
+    model = device_model()
+    tcp = model.pose(np.array([.41,1.47,1.07,1.20,-.07,-.70,-.208]))
+    hand = np.eye(4)
+    reference = ClutchReference(hand,tcp,np.eye(3),True)
+    hand[0,3] = .05
+    hand[:3,:3] = model.pin.exp3(np.array([0.,.10,0.]))
+    _,target = reference.targets(hand)
+    accepted = target.copy()
+    accepted.translation[0] -= .01
+    accepted.rotation = tcp.rotation
+    reference.commit(hand,target,accepted,True,limited_modalities=(True,False))
+    _,held = reference.targets(hand)
+    assert held.translation == pytest.approx(accepted.translation)
+    assert held.rotation == pytest.approx(target.rotation)
+
+
+def test_research_step_speed_limits_keep_the_device_feedback_lead():
+    model = device_model()
+    q = np.array([.41,1.47,1.07,1.20,-.07,-.70,-.208])
+    planner = DeviceEnvelope(model,q,step_speed_limits=(.1,.025))
+    target = model.pose(q).copy()
+    target.translation[0] += .03
+    max_step = 0.
+    for _ in range(10):
+        before = planner.last.copy()
+        moved,_ = planner.plan(target,q,.02)
+        max_step = max(max_step,float(np.max(np.abs(moved-before))))
+        assert np.linalg.norm(model.pose(moved).translation-model.pose(before).translation)<=.025*.02+1e-10
+    assert 0 < max_step <= .1*.02+1e-10
+    assert np.max(np.abs(planner.last-q)) > .1*.04
+
+
+def test_projection_return_softening_stays_within_inward_motion_cap():
+    recover = ClutchReference._return_fraction
+    assert recover(.05,.05,.01,.003)==0.
+    assert recover(.05,.051,.01,.003)==0.
+    assert 0 < recover(.05,.049,.01,.003) < recover(.05,.049,.01)
+    assert recover(.05,.04,.01,.003)==recover(.05,.04,.01)
 
 
 def test_repeated_tcp_loops_return_to_nearby_joint_posture():
@@ -298,6 +570,96 @@ def test_intersection_predicate_matches_reference_mesh_traversal():
     assert model.pin.computeCollisions(model.geom,model.geometry_data,True)==expected
     results.add(expected)
     assert results=={True,False}
+
+
+def test_adjacent_clearance_matches_full_collision_check_and_keeps_other_pairs():
+    model=device_model()
+    certificates=model.certify_adjacent_clearance()
+    assert len(certificates)==1 and certificates[0]['joint']=='joint3'
+    assert certificates[0]['distance_lower_bound_m']>0.
+    pair_index=certificates[0]['pair_index']
+    assert not model.geometry_data.activeCollisionPairs[pair_index]
+    assert all(active for index,active in enumerate(model.geometry_data.activeCollisionPairs) if index!=pair_index)
+    reference=model.pin.GeometryData(model.geom)
+    random=np.random.default_rng(31)
+    for q in random.uniform(model.lower,model.upper,(160,7)):
+        for data in (reference,model.geometry_data):
+            model.pin.updateGeometryPlacements(model.model,model.data,model.geom,data,q)
+        assert model.pin.computeCollisions(model.geom,model.geometry_data,True)==model.pin.computeCollisions(
+            model.geom,reference,True)
+
+    # For a different model whose adjacent placements intersect at neutral,
+    # even that pair must remain enabled.
+    altered=device_model()
+    pair=altered.geom.collisionPairs[pair_index]
+    adjacent,parent=(altered.geom.geometryObjects[index] for index in (pair.first,pair.second))
+    q=altered.pin.neutral(altered.model)
+    altered.pin.updateGeometryPlacements(altered.model,altered.data,altered.geom,altered.geometry_data,q)
+    adjacent.geometry=parent.geometry
+    adjacent.placement=altered.data.oMi[adjacent.parentJoint].inverse()*altered.geometry_data.oMg[pair.second]
+    assert not altered.certify_adjacent_clearance()
+    assert altered.geometry_data.activeCollisionPairs[pair_index]
+
+
+def test_clearance_reuse_preserves_collision_and_joint_limit_decisions():
+    model = device_model()
+    exact = model.pin.GeometryData(model.geom)
+    reused = CollisionClearanceReuse(model)
+    model.clearance_reuse = reused
+    anchor = np.array([.41,1.47,1.07,1.20,-.07,-.70,-.208])
+    reused.seed_at(anchor)
+    model.validate(anchor)
+    misses = reused.queries.copy()
+    moved = anchor.copy()
+    moved[0] -= .01
+    model.validate(moved)
+    assert np.array_equal(misses,reused.queries)
+    assert reused.hits.sum()>=len(reused.active)
+    reserve = anchor.copy()
+    reserve[0] = model.lower[0] + JOINT_MARGIN_RAD/2
+    model.validate(reserve,measured=True)
+    with pytest.raises(MotionRejected,match='command joint limit'):
+        model.validate(reserve)
+    invalid = anchor.copy()
+    invalid[0] = model.lower[0] - .001
+    with pytest.raises(MotionRejected,match='measured hard joint limit'):
+        model.validate(invalid,measured=True)
+
+    random = np.random.default_rng(17)
+    path = np.vstack((anchor+random.normal(0.,.001,(36,7)),random.uniform(model.lower,model.upper,(64,7))))
+    for q in path:
+        model.pin.updateGeometryPlacements(model.model,model.data,model.geom,exact,q)
+        expected = model.pin.computeCollisions(model.geom,exact,True)
+        assert reused.collides(q)==expected
+
+
+def test_clearance_reuse_falls_back_when_a_previously_separated_pair_collides():
+    from hppfcl import Sphere
+
+    model = device_model()
+    pair = model.geom.collisionPairs[0]
+    first,second = (model.geom.geometryObjects[i] for i in (pair.first,pair.second))
+    child = max(first.parentJoint,second.parentJoint)
+    anchor = np.array([.41,1.47,1.07,1.20,-.07,-.70,-.208])
+    model.pin.forwardKinematics(model.model,model.data,anchor)
+    perpendicular = {'JointModelRX':1,'JointModelRY':2,'JointModelRZ':0}
+    offset = np.zeros(3)
+    offset[perpendicular[model.model.joints[child].shortname()]] = .25
+    center = model.data.oMi[child].act(offset)
+    for shape in (first,second):
+        shape.geometry = Sphere(.01)
+        shape.placement = model.data.oMi[shape.parentJoint].inverse()*model.pin.SE3(np.eye(3),center)
+    model.geometry_data = model.pin.GeometryData(model.geom)
+    for index in range(1,len(model.geom.collisionPairs)):
+        model.geometry_data.deactivateCollisionPair(index)
+    reused = CollisionClearanceReuse(model)
+    separated = anchor.copy()
+    separated[model.model.idx_qs[child]] += .5
+    reused.seed_at(separated)
+    assert not reused.collides(separated)
+    assert reused.budget[0]>0.
+    assert reused.collides(anchor)
+    assert reused.fallbacks[0]==1
 
 
 def test_fixed_map_tracks_six_room_directions_for_all_wrist_orientations():
@@ -391,6 +753,58 @@ def test_release_between_two_control_ticks_invalidates_only_that_hand(monkeypatc
     reader.packet_sink=lambda *args:epochs.append((reader.hand_packet('l')[-1],reader.hand_packet('r')[-1]))
     reader._read()
     assert epochs==[(0,0),(1,0),(1,0),(1,1),(1,1),(2,2)]
+
+
+@pytest.mark.parametrize(('interruption','reason'),[('release','start_button_released'),('stop','stop_button_pressed'),
+                                                    ('tracking','controller_pose_lost')])
+def test_reader_wakes_pending_submission_on_invalidating_frame(monkeypatch,interruption,reason):
+    import threading
+    import time
+    from types import SimpleNamespace
+    import quest_world
+
+    initial, waiting, done = threading.Event(),threading.Event(),threading.Event()
+    pose = np.eye(4).T.ravel().tolist()
+    hand = dict(matrix=pose,primary=True,secondary=False,trigger=0.,grip=0.)
+
+    def line(seq, hands):
+        return json.dumps([seq,1.+seq*.011,dict(space='local-floor',visible=True,head=pose,hands=hands,
+                                                generation=1,frame=seq,device_ms=seq*11)]).encode()+b'\n'
+
+    class Response:
+        status = 200
+
+        def __iter__(self):
+            yield line(1,{'right':hand})
+            assert waiting.wait(1)
+            hands = {'right':dict(hand,primary=interruption!='release',secondary=interruption=='stop')}
+            yield line(2,hands if interruption!='tracking' else {})
+            assert done.wait(1)
+
+    sock=SimpleNamespace(settimeout=lambda *_:None,setsockopt=lambda *_:None)
+    conn=SimpleNamespace(sock=sock,request=lambda *_:None,getresponse=lambda:Response(),close=lambda:None)
+    monkeypatch.setattr(quest_world.http.client,'HTTPConnection',lambda *args,**kwargs:conn)
+    reader=quest_world.WorldReader('123/test')
+    reader.running=True
+    reader.packet_sink=lambda *_:initial.set()
+    wait = reader._hand_changed.wait
+
+    def signal_wait(timeout=None):
+        waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(reader._hand_changed,'wait',signal_wait)
+    worker = threading.Thread(target=reader._read,daemon=True)
+    worker.start()
+    try:
+        assert initial.wait(1)
+        first = reader.hand_packet('r',transport=True)
+        assert reader.wait_for_hand_change('r',first[5],first[-1],time.monotonic()+.5)
+        assert reader.frame_context('r')['last_hand_change']==reason
+        assert reader.hand_packet('l')[5]==0
+    finally:
+        done.set()
+        worker.join(timeout=1)
 
 
 @pytest.mark.parametrize('interruption', ['gap','visibility','websocket','new_session','reset','legacy'])

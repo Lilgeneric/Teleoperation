@@ -7,6 +7,7 @@ import threading
 import time
 
 GRIPPER_ID = 0x2A8
+TOGGLE_GRIPPER_SPEED_MM_S = 1000.
 # Local observation allowances. The right 100 mm gripper reports 100.287 mm
 # at rest. These margins apply to encoder readings only, never to a command.
 DEVICE_ENDPOINT_MARGIN_M = .0001
@@ -24,11 +25,13 @@ class GripperSettings:
     accel_mm_s2: float = 20.
     force_n: float = 1.
     max_width_mm: float = 70.
+    toggle: bool = False
 
     def __post_init__(self):
         if self.max_width_mm not in (70.,100.):raise ValueError("gripper-max-width-mm must be70 or100")
+        max_speed = TOGGLE_GRIPPER_SPEED_MM_S if self.toggle else 10.
         for name,value,low,high in [('open-mm',self.open_mm,0,self.max_width_mm),('closed-mm',self.closed_mm,0,self.max_width_mm),
-                ('speed-mm-s',self.speed_mm_s,.1,10),('accel-mm-s2',self.accel_mm_s2,.1,100),
+                ('speed-mm-s',self.speed_mm_s,.1,max_speed),('accel-mm-s2',self.accel_mm_s2,.1,100),
                 ('force-n',self.force_n,.1,1)]:
             if not math.isfinite(value) or not low<=value<=high:
                 raise ValueError(f'gripper-{name} must be finite and in{low}..{high}')
@@ -71,6 +74,45 @@ class GripperPlanner:
         width=self.last+velocity*dt
         if not -1e-10<=width<=self.settings.max_width_mm/1000+1e-10:raise ValueError('gripper cannot brake inside physical width range')
         self.last,self.velocity=min(self.settings.max_width_mm/1000,max(0.,width)),velocity
+        return self.last
+
+
+class ToggleGripperPlanner:
+    """Alternate opening and closing on trigger presses, with paced width commands."""
+
+    def __init__(self, settings, width):
+        self.settings = settings
+        self.open_next = True
+        self.reset(width)
+
+    def reset(self, width):
+        if not math.isfinite(width) or not 0 <= width <= self.settings.max_width_mm/1000:
+            raise ValueError('Invalid measured gripper width')
+        self.last = float(width)
+        self.target = self.last
+        self.trigger_released = False
+
+    def step(self, trigger, observed, dt):
+        if not math.isfinite(trigger) or not 0 <= trigger <= 1:
+            raise ValueError('Invalid trigger')
+        if not math.isfinite(observed) or not 0 <= observed <= self.settings.max_width_mm/1000:
+            raise ValueError('Invalid gripper observation')
+        if trigger <= .20:
+            self.trigger_released = True
+        elif trigger >= .65 and self.trigger_released:
+            self.target = (self.settings.open_mm if self.open_next else self.settings.closed_mm)/1000
+            self.open_next = not self.open_next
+            self.trigger_released = False
+
+        # Bound each step and keep the command close to the measured width.
+        # An object can stop the fingers while the driver maintains grip force.
+        period = .020
+        speed_m_s = self.settings.speed_mm_s/1000
+        step = speed_m_s * min(max(dt, 0.), period)
+        lead = max(.004, speed_m_s*period)
+        low = max(-step, min(0., observed-lead-self.last))
+        high = min(step, max(0., observed+lead-self.last))
+        self.last += max(low, min(high, self.target-self.last))
         return self.last
 
 

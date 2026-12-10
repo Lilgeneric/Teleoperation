@@ -1,6 +1,6 @@
 # Quest 2 × OPEN NERO 代码结构与算法
 
-日常启动、采集和排查见[本机操作手册](OPERATIONS.md)。本文以当前工作站的 `device` 配置为主，另列 ROS 2 原版和本站保留的历史入口。
+本文比较厂家 ROS 2 原版与本站的 `device` 链路，并标出本站保留的历史入口。日常启动、采集和排查见[本机操作手册](OPERATIONS.md)。当前工作树相对本地 `main` 的逐项功能对照、维护入口与实验脚本索引见[顺滑度分支维护指南](TELEOP_CODE_GUIDE.md)。
 
 ## 只用 QuestArmTeleop 能遥操吗？
 
@@ -93,7 +93,7 @@ Quest Browser 的 `local-floor` 提供同一房间参考系，`gripSpace` 提供
 
 按下 X/A 时保存同侧手柄相对位姿和机器人**实测** TCP 位姿。原始理想位移为 `p_tcp_target = p_tcp_anchor + M @ (p_hand - p_hand_anchor)`，增益为 1，内部位置单位为米。`M` 是头显到本臂基座的平移映射，包含轴符号。默认保持按下时的末端姿态。加 `--rotation` 时按 `R_tcp_target = B @ R_hand @ R_hand_anchor.T @ B.T @ R_tcp_anchor` 叠加相对转腕，其中 `B` 是旋转用的换基矩阵。手柄姿态变化自身不会旋转平移方向。
 
-`GripFilter` 用真实手柄采样间隔处理平移和 SO(3) 旋转，截止频率随速度在 6–22 Hz 之间变化。按键和扳机独立处理。松开键后保持，再按使用新的手柄和实测末端锚点。按住期间，本侧食指扳机操作本侧夹爪。目标夹爪开度为 0–100 mm，反馈校验允许端点的小幅编码器偏差，本站 100 mm 配置的允许反馈为 −0.100～100.500 mm。
+`GripFilter` 用真实手柄采样间隔处理平移和 SO(3) 旋转，截止频率随速度在 6–22 Hz 之间变化。松开 X/A 后保持，再按使用新的手柄和实测末端锚点。跟随期间，同侧食指扳机通过带迟滞的按下边沿交替选择打开和闭合。松开扳机保留所选开度，夹爪指令以最高 1,000 mm/s 靠近目标。按 20 ms 的控制周期，单步最多推进 20 mm，并根据实测开度缩短目标步长。跟随被中止时保持当前开度。本站夹爪指令范围为 0–100 mm，允许编码器反馈范围为 −0.100～100.500 mm。
 
 ### 3. 求下一小步并校验
 
@@ -103,12 +103,17 @@ Quest Browser 的 `local-floor` 提供同一房间参考系，`gripSpace` 提供
 
 软件限位时优先求还能执行的运动分量。已不可达的位移会从局部接手目标中扣除，回到可达方向时可继续跟随。程序只在手向内移动时有限地收回一部分偏差，避免停手后突然补走。实测硬越界、驱动碰撞等故障走会话锁定，由共享状态通知另一臂，观测和录像可继续。
 
+日常 `--rotation` 在距关节规划边界约 10° 内，对较快平移逐步降低手腕旋转权重，最小为普通权重的 25%。同时将关节余量不足的姿态偏好投影到冗余方向。两项都通过同一套步长、反馈和碰撞检查。日常固定腕姿模式继续沿用原策略。离线可用 `auto_research_teleop.py --candidate current --candidate limit-aware-translation` 复验，`current` 是此处的改动前对照。 [同输入离线对照](../reports/quest_limit_tracking_20261209/results.json)
+
 主机短时未收到帧时，控制循环先在实测关节位置保持。恢复判据同时使用主机收帧时间和 Quest 采样时间。若主机空窗在 100–300 ms、帧号和 Quest 采样连续、参考系一致，并且暂停期间未见松键或停止键，就等待积压降到 35 ms 以内并看到连续两帧正常节奏。恢复帧以当前手柄和实测 TCP 重设锚点，不提交新的跟随目标。丢踪、参考系变化、长时间断流或确实松键时，回到需要重新接手的保持状态。
 
 ```mermaid
 flowchart TD
-    READY[新鲜追踪与反馈 · 已见松键] -->|按下 X 或 A| ANCHOR[记录手柄与实测 TCP 锚点]
-    ANCHOR --> FOLLOW[跟随 · 逐步 IK · 检查后下发]
+    START[启动实动会话] --> DRIVE{驱动预检通过}
+    DRIVE -->|报警| EXIT[报告通道和关节 · 结束启动]
+    DRIVE -->|通过| READY[新鲜追踪与反馈 · 已见松键]
+    READY -->|按下 X 或 A| ANCHOR[记录手柄与实测 TCP 锚点]
+    ANCHOR --> FOLLOW[跟随 · 逐步 IK · TCP 和模型连杆检查]
     FOLLOW -->|目标到软件限位| PROJECT[下发仍可达分量 · 持续收手柄]
     PROJECT -->|手移回可达方向| FOLLOW
     FOLLOW -->|主机短时收帧中断| RESYNC[实测位置保持 · 等待积压消退]
@@ -129,8 +134,8 @@ flowchart TD
 | 参数 | 现行 `device` | 历史 `baseline` 对照 |
 | --- | --- | --- |
 | 理想平移增益 | 1:1 | 1:1 |
-| 固定球形范围 | 常规无应用层固定测试球，可达范围由模型、驱动与路径检查决定 | `can1` 300 mm，`can0` 100 mm |
-| 关节与末端速度、加速度 | 关节速度、关节加速度和法兰线速度使用设备读回值，与模型边界共同用于规划与校验 | 应用层 TCP 50 mm/s、100 mm/s²，关节 10°/s、30°/s² |
+| 本场起点范围 | TCP 和模型连杆偏移、单关节偏移均由操作者按需指定。规划距硬关节限位保留约 5° | `can1` 300 mm，`can0` 100 mm |
+| 关节与末端速度、加速度 | 日常目标步进使用设备读回的 TCP 线速度上限、关节速度和关节加速度上限 | 应用层 TCP 50 mm/s、100 mm/s²，关节 10°/s、30°/s² |
 | 控制器速度百分比 | `MOVE_J` 100%，是控制器配置值 | 10% |
 | 额外小范围 | 只在显式传入验向或姿态窗口参数时生效 | 配置固定包络 |
 
@@ -171,7 +176,7 @@ flowchart TD
 
 ## 与官网 Git clone 的差异
 
-基线按 [repository-versions.json](../config/repository-versions.json) 对齐。父仓以源码快照收录厂商目录，原工作站内的厂家克隆也保留各自的 Git 历史。以下对照以 `main` 日常 `device` 模式为准。逐功能及逐文件的核对结果见 [main 与官方原版对照](UPSTREAM_COMPARISON.md)。
+基线按 [repository-versions.json](../config/repository-versions.json) 对齐。父仓以源码快照收录厂商目录，原工作站内的厂家克隆也保留各自的 Git 历史。以下对照以日常 `device` 模式为主，顺滑度研究入口单独说明。 厂家原版与共同基线的逐功能快照见 [上游对照](UPSTREAM_COMPARISON.md)。
 
 | 子仓 | 本机基线与当前状态 |
 | --- | --- |
@@ -192,7 +197,7 @@ flowchart TD
 | 短断流恢复 | 原版 APK 与 ROS 路线按节点使用输入。 | 区分主机收帧一时拥堵和真实丢踪，避免回来时突然追赶。 | 短时主机空窗先保持，核对源端帧时钟、序号、参考系、按键和积压后，以当前手柄和实测末端重设锚点。长断流、追踪重设或松键回到等待接手。 [输入连续性](../scripts/quest_world.py) · [控制器](../scripts/nero_safe_teleop.py) |
 | 有界差分 IK 与姿态连续性 | 用 IPOPT 在 URDF 关节范围内求整组关节角，加入历史平滑项。 | 减少连续遥操中的大幅变姿，实机跟不上时控制指令的领先量。 | 默认从上次关节目标出发，以名义 50 Hz 做有界局部求解。近奇异位形加阻尼，在冗余方向偏向本场实测起始姿态。将模型范围与设备读回范围取交集，约束单步速度、关节加速度和编码器领先量。 [运动规划](../scripts/nero_safe_teleop.py) · [限值读取](../scripts/nero_limits.py) |
 | 软件限位、回退与硬故障 | IK 优化受模型关节上下限约束。开启碰撞检查时，IK 节点在关节目标之后另发碰撞结果，NERO 配置默认关闭这项发布。 | 让到边界的轴可以向内退，同时拦截实测硬越界和驱动故障。 | 软件限位保留其他可达分量，局部锚点吸收裁掉的位移。下发前检查候选、配置的单臂自碰撞对、两条关节路径及最新反馈。驱动报警等硬故障锁定本场运动并保留观测。 [候选与路径](../scripts/nero_safe_teleop.py) · [反馈门控](../scripts/nero_feedback.py) · [双臂联锁](../scripts/quest_interlock.py) |
-| 夹爪控制与反馈 | 食指扳机生成比例夹爪目标，官方双臂参数为 70 mm。 | 让夹爪随同侧手柄操作，并适配本站 100 mm 行程。 | `main` 的 `device` 模式在按住跟随键时，将本侧食指扳机按比例映射到 0–100 mm。发送前核对夹爪模式、读回量程、反馈新鲜度及故障状态。测量端点容差用于反馈。 [夹爪模块](../scripts/nero_gripper.py) · [执行器](../scripts/nero_safe_teleop.py) |
+| 夹爪控制与反馈 | 食指扳机生成比例夹爪目标，官方双臂参数为 70 mm。 | 松扳机后可保持抓取或打开状态，适配本站 100 mm 行程。 | 日常跟随用本侧扳机边沿切换开合，限速发目标开度，并检查模式、量程、新鲜度和驱动故障。测量端点容差用于反馈。 [夹爪模块](../scripts/nero_gripper.py) · [执行器](../scripts/nero_safe_teleop.py) |
 | 统一入口、预演与设备维护 | 通过 ROS launch 启动，使用 ROS 话题和 RViz 查看状态。 | 把日常操作和现场诊断集中在同一套入口。 | CLI 与工作台共用会话调度。每臂独立 worker，预演使用实测起点生成候选，实机模式经驱动预检与下发检查。提供保持、独立失能、只读驱动检查和条件受限的单关节清错。 [会话入口](../scripts/quest_session.py) · [驱动检查](../scripts/nero_drive_check.py) · [失能](../scripts/nero_disable.py) |
 | 三路 RGB 与采集工作台 | 官方双臂 launch 提供机器人话题和 RViz。 | 采集时同时看到相机、追踪、左右臂和夹爪状态。 | 三路相机按设备身份绑定，工作台和录制进程共享 RGB 帧及主机时间戳。工作台可预览、启动采集、查看帧率和反馈，并与 CLI 共用录制状态。 [相机配置](../config/cameras.json) · [相机共享](../scripts/quest_camera_feed.py) · [工作台](../scripts/quest_dashboard.py) |
 | 切条、重录与数据质量 | 固定提交的官方双臂 launch 未包含示教分条。 | 操作者可在原地继续录下一条，也能判断一条记录是否完整。 | CLI、工作台或 Quest 侧握把切条。重录保留原条并写替代关系。按主机单调时钟分别保存观测和实发命令，统计相机、手柄、编码器和命令的覆盖、缺口和有效动作。 [侧握把](../scripts/quest_record_buttons.py) · [分条与清单](../scripts/quest_episode.py) |
@@ -208,6 +213,8 @@ flowchart TD
 | `pub_pose.py`、`pub_delta_pose.py` | 等到真实输入和反馈再启动，便于记录按键。 | 跳过旧帧和重复帧，发布 `quest_buttons`，在启动键上升沿记录手柄与实测末端锚点。ROS 路线保留 A/X 启动、B/Y 停止语义。 |
 | `arm_ik_pose_node.py`、NERO YAML、`CMakeLists.txt` | 适配新版 URDF 和安装环境。 | 新建 TCP frame 后重新构造 Pinocchio Data，校验输出关节数，锁定模型中的 `gripper`，安装预演工具和 APK。优化目标和求解器沿用原版。 |
 | `teleop_nero_dryrun.launch.py`、`dryrun_feedback.py`、`dryrun_recorder.py`、`rgb_cameras.py` | 使用真实编码器和相机检查 ROS 输入到 IK 候选的链路。 | 在独立 ROS 话题中连接只读反馈、预演候选及观测记录。RGB `Source` 也被日常采集和工作台复用。 |
+
+顺滑度研究另有原始帧采样、规划与 CAN 时间分解、候选参数预演及轨迹回放研究。右臂 10 ms 提交相位需显式开启。各候选的适用条件和实测范围见 [顺滑度实验](TELEOP_SMOOTHNESS.md)。日常流程图按默认节拍绘制。
 
 `unitree-umi` 是本机参考项目中的设计来源。参考了 `src/unitree_umi/teleop/relative.py` 的固定锚点、`docs/COORDINATE_CONTRACT.md` 的坐标与追踪连续性、`src/unitree_umi/hardware/relative_runtime.py` 的反馈控制、`src/unitree_umi/dataset/collection.py` 的录制与回看。本站运行所需的 Quest 输入、NERO 模型、夹爪和 CAN 代码均来自本站及 AgileX 依赖，运行时无需安装或启动 `unitree-umi`。
 

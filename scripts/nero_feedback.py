@@ -1,6 +1,6 @@
 """Receive-only freshness gate. A short gap blocks targets; recovery needs a new clutch."""
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import threading
 import time
@@ -21,6 +21,7 @@ class FeedbackSnapshot:
     reason: str
     ages_s: dict
     joint_spread_s: float | None
+    invalid_timestamps: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,7 @@ class FeedbackGate:
         self.lock = threading.Lock()
         self.generated = {}
         self.boot_generated = {}
+        self.invalid_timestamps = {}
         self.history = {aid:deque(maxlen=100) for aid in self.required_ids}
         self.needs_recovery = False
         self.recovery_since = None
@@ -65,6 +67,13 @@ class FeedbackGate:
             self.generated[aid] = generated
             self.boot_generated[aid] = boot_generated
             self.history[aid].append((stamp,generated,boot_generated))
+            if generated is None:
+                self.invalid_timestamps[hex(aid)] = dict(
+                    kernel_timestamp_s=stamp if math.isfinite(stamp) else None,
+                    wall_receive_s=wall,monotonic_receive_s=now,
+                    wall_minus_kernel_s=lag if math.isfinite(lag) else None)
+            elif self.invalid_timestamps:
+                self.invalid_timestamps.pop(hex(aid),None)
 
     def sample_timing(self, aid, stamp):
         """A cached SDK value inherits the monotonic timestamp of its exact kernel frame."""
@@ -84,6 +93,7 @@ class FeedbackGate:
         with self.lock:
             records = dict(self.generated)
             boot = dict(self.boot_generated)
+            invalid_timestamps = dict(self.invalid_timestamps)
         elapsed = self.elapsed()
         ages = {hex(i): (None if records.get(i) is None else max(0., now - records[i],elapsed-boot[i])) for i in self.required_ids}
         hard = [i for i in self.required_ids if ages[hex(i)] is None or ages[hex(i)] > HARD_LIMIT_S]
@@ -97,7 +107,7 @@ class FeedbackGate:
         if spread is not None and spread > .05:
             reason += f' joint-group spread={spread*1000:.1f}ms'
         return FeedbackSnapshot(not stale and spread is not None and spread <= .05,
-                                bool(hard), reason, ages, spread)
+                                bool(hard), reason, ages, spread, invalid_timestamps)
 
     def poll(self, now=None):
         now = self.monotonic() if now is None else now

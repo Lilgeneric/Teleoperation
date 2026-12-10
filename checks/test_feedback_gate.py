@@ -108,6 +108,20 @@ def test_invalid_or_future_kernel_timestamp_never_authorizes_motion(timestamp):
     assert not gate.poll().allow_targets
 
 
+def test_invalid_timestamp_detail_marks_a_received_frame_and_clears_on_next_valid_frame():
+    gate,clock = setup_gate()
+    aid = 0x263
+    invalid = clock.wall()+.010
+    gate.observe(can.Message(arbitration_id=aid,data=bytes(8),is_extended_id=False,timestamp=invalid))
+    snapshot = gate.snapshot()
+    assert snapshot.hard_failure and snapshot.ages_s[hex(aid)] is None
+    detail = snapshot.invalid_timestamps[hex(aid)]
+    assert detail['kernel_timestamp_s']==pytest.approx(invalid)
+    assert detail['wall_minus_kernel_s']==pytest.approx(-.010)
+    gate.observe(can.Message(arbitration_id=aid,data=bytes(8),is_extended_id=False,timestamp=clock.wall()))
+    assert gate.snapshot().fresh and not gate.snapshot().invalid_timestamps
+
+
 def test_stop_button_requires_release_before_restart():
     clutch=FollowClutch();clutch.sample(False,False,True)
     assert clutch.sample(True,False,True)

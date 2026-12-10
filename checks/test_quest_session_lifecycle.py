@@ -15,6 +15,61 @@ from nero_drive_check import DriveProblem
 from quest_boundary import BoundaryReadiness, BoundarySettingError, QuestBoundary
 
 
+@pytest.mark.parametrize('option',['--right-preview-submit-ms','--right-preview-min-submit-ms'])
+@pytest.mark.parametrize(('args','allowed'),[
+    (['--preview','--arms','can0'], True),
+    (['--preview','--arms','both'], True),
+    (['--preview','--arms','can1'], False),
+    (['--site-clear','--arms','can0'], False),
+])
+def test_submission_timing_option_requires_right_arm_preview(monkeypatch,option,args,allowed):
+    monkeypatch.setattr(sys,'argv',['quest_session.py','teleop',option,'10',*args])
+    monkeypatch.setattr(quest_session,'run',lambda parsed:parsed.right_preview_submit_ms or parsed.right_preview_min_submit_ms)
+    if allowed:
+        assert quest_session.main()==10.
+    else:
+        with pytest.raises(SystemExit) as exit:
+            quest_session.main()
+        assert exit.value.code==2
+
+
+@pytest.mark.parametrize(('args','allowed'),[
+    (['--preview','--arms','can0'],True),
+    (['--site-clear','--arms','both'],True),
+    (['--site-clear','--arms','can1'],False),
+    (['--arms','can0'],False),
+    (['--preview','--arms','can0','--commission-up-mm','5'],False),
+])
+def test_right_submit_phase_uses_normal_site_and_arm_checks(monkeypatch,args,allowed):
+    monkeypatch.setattr(sys,'argv',['quest_session.py','teleop','--right-submit-phase',*args])
+    monkeypatch.setattr(quest_session,'run',lambda parsed:parsed.right_submit_phase)
+    if allowed:
+        assert quest_session.main() is True
+    else:
+        with pytest.raises(SystemExit) as exit:
+            quest_session.main()
+        assert exit.value.code==2
+
+
+@pytest.mark.parametrize(('args','allowed'), [
+    (('teleop','--preview','--arms','both'), True),
+    (('record','--site-clear','--arms','can1'), True),
+    (('teleop','--arms','both'), False),
+    (('teleop','--preview','--profile','baseline'), False),
+    (('teleop','--preview','--commission-up-mm','5'), False),
+    (('enable','--preview'), False),
+])
+def test_certified_clearance_session_uses_ordinary_site_checks(monkeypatch,args,allowed):
+    monkeypatch.setattr(sys,'argv',['quest_session.py',*args,'--certified-adjacent-clearance'])
+    monkeypatch.setattr(quest_session,'run',lambda parsed:parsed.certified_adjacent_clearance)
+    if allowed:
+        assert quest_session.main() is True
+    else:
+        with pytest.raises(SystemExit) as exit:
+            quest_session.main()
+        assert exit.value.code==2
+
+
 @pytest.fixture
 def simulated_session_socket(monkeypatch):
     # These session tests inject commands directly and have no OS socket peer.
@@ -105,10 +160,11 @@ def test_wireless_scan_cleanup_is_limited_to_background_settings(monkeypatch, sc
     assert (('am','force-stop', settings) in calls) is closes
 
 
-def test_startup_collision_keeps_both_workers_readonly_even_when_peer_is_healthy(
-        tmp_path,monkeypatch,simulated_session_socket,capsys):
+@pytest.mark.parametrize('action',['record','teleop'])
+def test_startup_collision_returns_before_launching_any_workers(
+        tmp_path,monkeypatch,simulated_session_socket,capsys,action):
     for directory in ('data','.state','config'):(tmp_path/directory).mkdir()
-    for name,value in [('cameras',[]),('held_sessions',{})]:
+    for name,value in [('cameras',[]),('held_sessions',{}),('live_site',{})]:
         (tmp_path/'config'/(name+'.json')).write_text(json.dumps(value))
     monkeypatch.setattr(quest_session,'ROOT',tmp_path)
     monkeypatch.setattr(quest_session,'STATE',tmp_path/'.state')
@@ -117,21 +173,60 @@ def test_startup_collision_keeps_both_workers_readonly_even_when_peer_is_healthy
     monkeypatch.setattr(quest_session,'input_transport',lambda _,motion_fd: {})
     monkeypatch.setattr(quest_world,'ensure_input',lambda *_:'test')
     monkeypatch.setattr(quest_session.signal,'signal',lambda *_:None)
-    launched=[]
-    def launch(command,**opts):
-        launched.append(command)
-        return SimpleNamespace(poll=lambda:0,wait=lambda:0,returncode=0)
-    monkeypatch.setattr(quest_session.subprocess,'Popen',launch)
-    args=SimpleNamespace(action='teleop',arms='both',preview=False,keep_quest_boundary=True,transport='auto',
+    monkeypatch.setattr(quest_session.subprocess,'Popen',lambda *_a,**_k:pytest.fail('launched worker after a failed preflight'))
+    args=SimpleNamespace(action=action,arms='both',preview=False,keep_quest_boundary=True,transport='auto',
                          headset_mode='desktop',profile='device',duration=.01,commission_horizontal_mm=None,
-                         commission_up_mm=None,rotation=True,posture_window_deg=0)
+                         commission_up_mm=None,rotation=True,posture_window_deg=0,certified_adjacent_clearance=True)
     assert quest_session.run(args)==3
-    assert len(launched)==2
-    assert all('--execute' not in c and '--enable-on-start' not in c for c in launched)
+    assert not list((tmp_path/'data').iterdir())
     stdout=capsys.readouterr().out
     assert 'clear-collision --arm can1 --joint 1 --supported' in stdout
     assert 'clear-collision --arm can0' not in stdout
-    assert '本场运动输出已锁定，仅继续观测' in stdout
+    assert '仅需观测时请重新运行并加 --preview' in stdout
+
+
+def test_site_inhibit_blocks_dual_start_with_healthy_drive_feedback(
+        tmp_path,monkeypatch,simulated_session_socket,capsys):
+    for name in ('config','.state','data'):
+        (tmp_path/name).mkdir()
+    (tmp_path/'config/live_site.json').write_text(json.dumps(
+        dict(motion_inhibit_channels={'can1':'repeat J1 fault'})))
+    monkeypatch.setattr(quest_session,'ROOT',tmp_path)
+    monkeypatch.setattr(quest_session,'STATE',tmp_path/'.state')
+    monkeypatch.setattr(quest_session,'CONTROL',tmp_path/'.state/control')
+    monkeypatch.setattr(quest_session.signal,'signal',lambda *_:None)
+    monkeypatch.setattr(quest_session,'drive_problems',lambda *_,**_kw:{})
+    monkeypatch.setattr(quest_session.subprocess,'Popen',lambda *_a,**_k:pytest.fail('launched a motion worker'))
+    args=SimpleNamespace(action='record',arms='both',preview=False)
+    assert quest_session.run(args)==3
+    assert not list((tmp_path/'data').iterdir())
+    assert 'can1  现场运动已暂停。repeat J1 fault' in capsys.readouterr().out
+    monkeypatch.setattr(sys,'argv',['quest_session.py','drives'])
+    assert quest_session.main()==3
+    assert 'can1  现场运动已暂停' in capsys.readouterr().out
+    assert not quest_session.report_site_motion_inhibits(['can0'])
+
+
+def test_busy_session_reports_saving_instead_of_raw_lock_error(tmp_path,monkeypatch):
+    monkeypatch.setattr(quest_session,'STATE',tmp_path)
+    monkeypatch.setattr(quest_session,'CONTROL',tmp_path/'control')
+    handlers={}
+    monkeypatch.setattr(quest_session.signal,'signal',lambda sig,handler:handlers.update({sig:handler}))
+    args=SimpleNamespace(action='record',arms='both')
+    with (tmp_path/'single_arm_executor.motion.lock').open('a') as lock:
+        quest_session.fcntl.flock(lock,quest_session.fcntl.LOCK_EX|quest_session.fcntl.LOCK_NB)
+        active=tmp_path/'quest_active.json'
+        active.write_text(json.dumps(dict(phase='recording',run_id='test')))
+        with pytest.raises(RuntimeError,match='quest_session.sh stop'):
+            quest_session.run(args)
+        active.write_text(json.dumps(dict(phase='finalizing',run_id='test')))
+        with pytest.raises(RuntimeError,match='正在保存'):
+            quest_session.run(args)
+        assert '结束会话并保存' in quest_session.request_action('stop')
+        assert '结束会话并保存' in quest_session.request_action('stop@test',from_dashboard=True)
+    assert handlers[quest_session.signal.SIGTSTP] is handlers[quest_session.signal.SIGINT]
+    active.unlink()
+    assert quest_session.request_action('stop')=='当前没有运行中的 Quest 会话。'
 
 
 @pytest.mark.parametrize('initially_paused',[False,True])
@@ -209,6 +304,105 @@ def test_page_status_and_an_open_socket_require_an_actual_pose():
     assert hub.health()['state'] != 'tracking'
 
 
+def test_emulated_head_and_hand_gestures_are_distinguished_from_lost_transport():
+    hub=quest_world.FrameHub()
+    hub.connected=True
+    frame=dict(space='local-floor',visible=True,head=None,hands={},
+               head_tracking_problem='emulated_position')
+    hub.publish(frame)
+    assert hub.health()['head_tracking_problem']=='emulated_position'
+    hint=quest_world.describe(hub.health())
+    assert '3DoF' in hint and '房间' not in hint
+    assert quest_world.decode(frame)==({}, {})
+
+    hub.publish(dict(frame,visible=False,transport_ack_valid=False))
+    assert hub.health()['head_tracking_problem']=='transport_ack'
+    pose=[1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.]
+    hub.publish(dict(frame,head=pose,hand_tracking=True))
+    assert hub.health()['state']=='tracking'
+    assert hub.health()['head_tracking_problem'] is None
+    assert hub.health()['hands']==[]
+    assert '唤醒 Touch 手柄' in quest_world.describe(hub.health())
+
+
+def test_desktop_wakes_once_per_visible_head_pose_loss():
+    wakes=[]
+    link=SimpleNamespace(repair=lambda _:False,android_ready=lambda:True,awake=lambda:True,
+                         foreground_panel=lambda:None,wake=wakes.append)
+    recovery=quest_world.PageRecovery(link,True)
+    recovery.need_wake=False
+    health=dict(quest_world.FrameHub().health(),connected=True,frame_age_s=.015,
+                state='hidden_or_no_head',head_tracking_problem='emulated_position')
+    assert recovery.step(health,True,0)=='waking'
+    assert recovery.step(health,True,8)=='waiting_frames'
+    assert recovery.step(dict(health,state='tracking',head_tracking_problem=None),False,10)=='waiting_page'
+    assert recovery.step(health,True,12)=='waking'
+    assert wakes==[True,True]
+
+
+def test_host_reopens_retained_page_once_after_continuous_invalid_positions():
+    opened=[]
+    link=SimpleNamespace(repair=lambda _:False,android_ready=lambda:True,awake=lambda:True,
+                         foreground_panel=lambda:None,show=lambda:opened.append('page'))
+    recovery=quest_world.PageRecovery(link,False)
+    recovery.need_wake=False
+    lost=dict(quest_world.FrameHub().health(),connected=True,frame_age_s=.01,
+              state='hidden_or_no_head',head_tracking_problem='emulated_position')
+    assert recovery.step(lost,False,0)=='waiting_frames'
+    assert recovery.step(lost,False,13)=='waiting_frames'
+    assert recovery.step(lost,False,15)=='reopening_tracking'
+    assert recovery.step(lost,True,35)=='waiting_frames'
+    assert opened==['page']
+
+    live=dict(lost,state='tracking',head_tracking_problem=None)
+    assert recovery.step(live,False,36)=='waiting_page'
+    assert recovery.step(lost,False,37)=='waiting_frames'
+    hidden=dict(lost,head_tracking_problem='hidden')
+    assert recovery.step(hidden,False,60)=='waiting_frames'
+    assert recovery.step(lost,False,62)=='waiting_frames'
+    assert recovery.step(lost,False,77)=='reopening_tracking'
+    assert opened==['page','page']
+
+
+def test_loopback_quest_stream_preserves_clutch_edges_on_both_readers(tmp_path):
+    from quest_world_stream_ab import replay
+
+    pose = [1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.]
+    frames = []
+    for index,(left,right,tracked) in enumerate(((False,False,True),(True,True,True),
+                                                (False,True,True),(False,False,False))):
+        hands = {side:dict(matrix=pose,primary=pressed,secondary=False,trigger=.3,grip=.4)
+                 for side,pressed in (('left',left),('right',right))}
+        data = dict(space='local-floor',visible=tracked,head=pose if tracked else None,
+                    hands=hands if tracked else {},frame=100+index,device_ms=5010.+index*15.,
+                    room_id='a'*32,room_revision=0,generation=1)
+        frames.append(dict(sequence=60+index,received_ns=(index+1)*15_000_000,frame=data))
+    observed = replay(frames,False,tmp_path/'replayed')
+    for arm,stats in observed['arms'].items():
+        assert stats['frames']==4
+        rows = [json.loads(line) for line in (tmp_path/'replayed'/f'{arm}.jsonl').read_text().splitlines()]
+        assert [r['source_sequence'] for r in rows]==[60,61,62,63]
+        assert rows[2]['hand']['l']['last_hand_change']=='start_button_released'
+        assert rows[2]['hand']['r']['last_hand_change'] is None
+        assert rows[3]['hand']['r']['last_hand_change']=='head_pose_lost'
+
+
+def test_world_reader_can_stop_while_http_socket_is_being_opened(monkeypatch):
+    reader = quest_world.WorldReader('80/offline_test')
+    reader.running = True
+    closed = []
+
+    def request(*_):
+        reader.stop()
+
+    connection = SimpleNamespace(sock=None,request=request,close=lambda:closed.append(True))
+    monkeypatch.setattr(quest_world.http.client,'HTTPConnection',lambda *a,**k:connection)
+    reader._read()
+    assert not reader.running
+    assert reader.error is None
+    assert closed
+
+
 def test_click_prompt_requires_a_recent_visible_page(monkeypatch):
     monkeypatch.setattr(quest_world.time,'monotonic',lambda:24000.)
     hub=quest_world.FrameHub()
@@ -222,6 +416,9 @@ def test_click_prompt_requires_a_recent_visible_page(monkeypatch):
     assert '确认场地' in quest_world.describe(hub.health())
     hub.presentation='waiting_page'
     assert '扣一下' in quest_world.describe(hub.health())
+    hub.page_state='retry_tracking'
+    hub.page_detail='持续处于 3DoF，请选择「进入手柄追踪」'
+    assert quest_world.describe(hub.health())==hub.page_detail
     hub.page_state='error'
     hub.page_detail='NotAllowedError'
     assert 'NotAllowedError' in quest_world.describe(hub.health())
@@ -529,7 +726,7 @@ def test_powered_start_waits_for_both_hands_before_starting_workers(monkeypatch)
     assert next(states,None) is None
 
 
-@pytest.mark.parametrize('stop_at',['offline','boundary','tracking','resumed'])
+@pytest.mark.parametrize('stop_at',['offline','before_worker_ready','boundary','tracking','resumed'])
 def test_record_can_split_during_guardian_and_stop_after_tracking_recovers(tmp_path,monkeypatch,
                                                                           simulated_session_socket,stop_at):
     from io import BytesIO
@@ -561,6 +758,7 @@ def test_record_can_split_during_guardian_and_stop_after_tracking_recovers(tmp_p
     configs=[dict(name=name,serial=name,width=8,height=8) for name in ('camera_a','camera_b','camera_c')]
     (tmp_path/'config/cameras.json').write_text(json.dumps(configs))
     (tmp_path/'config/held_sessions.json').write_text(json.dumps({'can0':'hold','can1':'hold'}))
+    (tmp_path/'config/live_site.json').write_text('{}')
     out=BytesIO()
     Image.new('RGB',(8,8)).save(out,format='JPEG')
     jpeg=out.getvalue()
@@ -620,7 +818,11 @@ def test_record_can_split_during_guardian_and_stop_after_tracking_recovers(tmp_p
 
         worker.poll=poll
         worker.wait=lambda: worker.returncode
-        worker.terminate=lambda:setattr(worker,'returncode',0)
+        def terminate():
+            code=-quest_session.signal.SIGTERM if stop_at=='before_worker_ready' else 0
+            worker.returncode=code
+
+        worker.terminate=terminate
         workers[target.name]=worker
         return worker
 
@@ -639,7 +841,7 @@ def test_record_can_split_during_guardian_and_stop_after_tracking_recovers(tmp_p
         have_frames=image_count>=9
         if stage=='offline' and len(attempts)>=2 and have_frames:
             assert len(endpoints)==1 and not next(iter(endpoints)).exists()
-            command=b'stop' if stop_at=='offline' else b'next'
+            command=b'stop' if stop_at in ('offline','before_worker_ready') else b'next'
             return sock,[],[]
         if stage=='boundary' and boundary_started and have_frames:
             assert json.loads(next(iter(endpoints)).read_text())=={'endpoint':'123/test'}
@@ -685,10 +887,12 @@ def test_record_can_split_during_guardian_and_stop_after_tracking_recovers(tmp_p
     assert quest_session.run(args)==2  # Coverage incomplete is reported after files are saved.
     session=next((tmp_path/'data').iterdir())
     assert command==b'stop'
-    assert boundary_started==([] if stop_at=='offline' else [True,False])
+    saved=json.loads((session/'session.json').read_text())
+    assert saved['stopped_before_ready']==(['can1','can0'] if stop_at=='before_worker_ready' else [])
+    assert boundary_started==([] if stop_at in ('offline','before_worker_ready') else [True,False])
     assert not next(iter(endpoints)).exists()
     assert not list(session.rglob('endpoint.json'))
-    episode_count={'offline':1,'boundary':2,'tracking':3,'resumed':3}[stop_at]
+    episode_count={'offline':1,'before_worker_ready':1,'boundary':2,'tracking':3,'resumed':3}[stop_at]
     assert len(list(session.glob('episode_*')))==episode_count
     for number in range(1,episode_count+1):
         episode=session/f'episode_{number:04d}'
@@ -932,8 +1136,8 @@ def test_browser_reconnect_preserves_xr_and_real_end_requires_a_new_gesture():
     js=html.split('<script>')[1].split('</script>')[0]
     harness=r"""
 const vm=require('vm'),assert=require('assert').strict;
-const sockets=[], callbacks={}, dom={}, online=[], timers=new Map();
-let entered=0,ended=0,gen=0,raf,spaceReset;
+    const sockets=[], dom={}, online=[], timers=new Map(), reports=[];
+    let callbacks={},entered=0,ended=0,gen=0,raf,spaceReset,now=0;
 const ui={addEventListener:(_,cb)=>dom.click=cb,focus(){}};
 const doc={getElementById:id=>id==='start'?ui:{},addEventListener(){},visibilityState:'visible',
     createElement:()=>({getContext:()=>({makeXRCompatible:async()=>{},bindFramebuffer(){},clearColor(){},clear(){}})})};
@@ -943,13 +1147,15 @@ const session={requestReferenceSpace:async()=>({addEventListener:(name,cb)=>{if(
 class WS{constructor(){this.readyState=1;this.bufferedAmount=0;sockets.push(this);}
     close(){this.readyState=3;if(this.onclose)this.onclose();}send(frame){online.push(JSON.parse(frame));}}
 WS.OPEN=1;
-const ctx={navigator:{xr:{requestSession:async()=>{entered++;return session;}}},document:doc,window:{addEventListener(){}},
+const ctx={navigator:{xr:{requestSession:async()=>{entered++;callbacks={};return session;}}},document:doc,window:{addEventListener(){}},
     crypto:{getRandomValues:a=>a.fill(entered)},XRWebGLLayer:class{},WebSocket:WS,location:{href:'http://127.0.0.1:38762/test/'},URL,
-    fetch:()=>Promise.resolve(),setInterval(){},setTimeout:cb=>{timers.set(++gen,cb);return gen;},clearTimeout:id=>timers.delete(id)};
+        performance:{now:()=>++now},fetch:(_,options)=>{reports.push(JSON.parse(options.body));return Promise.resolve();},setInterval(){},
+        setTimeout:cb=>{timers.set(++gen,cb);return gen;},clearTimeout:id=>timers.delete(id)};
 vm.runInNewContext(SCRIPT,ctx);
 (async()=>{
  await dom.click();assert.equal(entered,1);
  sockets[0].onmessage({data:'old'});raf(1,{getViewerPose:()=>null});
+     assert.ok(online[0].ack_client_ms<online[0].callback_ms && online[0].callback_ms<online[0].send_ms);
  sockets[0].close();assert.equal(ended,0);assert.equal(timers.size,1);
  const cb=[...timers.values()][0];timers.clear();cb();
  raf(2,{getViewerPose:()=>null});assert.equal(online.length,1);
@@ -963,6 +1169,33 @@ vm.runInNewContext(SCRIPT,ctx);
  await session.end();assert.equal(ui.disabled,false);assert.equal(timers.size,0);assert.equal(entered,1);
  await dom.click();sockets[2].onmessage({data:'next'});raf(6,{getViewerPose:()=>null});
  assert.notEqual(online[4].room_id,online[0].room_id);assert.equal(online[4].room_revision,0);
+ const emulated={getViewerPose:()=>({emulatedPosition:true})};
+ now+=11000;raf(7,emulated);
+ assert.equal(ended,1);
+ assert.equal(online[5].head_tracking_problem,'emulated_position');
+ assert.equal(online[5].head,null);assert.equal(Object.keys(online[5].hands).length,0);
+ assert.match(reports[reports.length-1].detail,/方向追踪/);
+ now+=1500;raf(8,emulated);
+ assert.equal(ended,2);assert.equal(ui.disabled,false);
+ assert.equal(reports[reports.length-1].state,'retry_tracking');
+ assert.match(reports[reports.length-1].detail,/3DoF.*进入手柄追踪/);
+ assert.equal(online.length,6);
+
+ await dom.click();sockets[3].onmessage({data:'retry'});
+ const actual={getViewerPose:()=>({emulatedPosition:false,transform:{matrix:[1]}})};
+ raf(9,actual);
+ const room=online[online.length-1].room_id;
+ now+=100;raf(10,emulated);now+=1000;raf(11,actual);
+ assert.equal(ended,2);assert.equal(online[online.length-1].room_id,room);
+ raf(12,emulated);
+ session.visibilityState='visible-blurred';callbacks.visibilitychange[0]();
+ now+=20000;raf(13,emulated);
+ assert.equal(ended,2);
+ session.visibilityState='visible';callbacks.visibilitychange[0]();
+ raf(14,emulated);now+=11900;raf(15,emulated);
+ assert.equal(ended,2);
+ now+=200;raf(16,emulated);
+ assert.equal(ended,3);assert.equal(reports[reports.length-1].state,'retry_tracking');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """
     subprocess.run(['node','-e','const SCRIPT='+json.dumps(js)+';\n'+harness],check=True)
